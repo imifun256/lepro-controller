@@ -24,7 +24,7 @@ sed 's|<manifest |<manifest package="dev.imifun.leprocontroller" |' \
   --manifest "$OUT/AndroidManifest.xml" \
   -A app/src/main/assets \
   --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 13 --version-name 2.2 \
+  --version-code 14 --version-name 2.3 \
   "$OUT/res.zip"
 
 echo "== kotlinc =="

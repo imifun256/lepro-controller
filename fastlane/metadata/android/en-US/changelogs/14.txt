@@ -1,0 +1,1 @@
+Fixed clipped bottom edge on multi-line header/status text. Added light renaming (synced to the Lepro cloud).

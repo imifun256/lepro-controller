@@ -1,6 +1,7 @@
 package dev.imifun.leprocontroller
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -48,6 +49,7 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(bg)
+            clipChildren = false; clipToPadding = false
             setPadding(dp(16), dp(16), dp(16), dp(32)) }
         val frame = FrameLayout(this).apply { setBackgroundColor(bg) }
         frame.addView(ScrollView(this).apply { setBackgroundColor(bg); addView(root) })
@@ -130,8 +132,13 @@ class MainActivity : Activity() {
         text = s; textSize = size; setTextColor(color)
         if (bold) setTypeface(typeface, Typeface.BOLD)
         includeFontPadding = true
-        setLineSpacing(dp(2).toFloat(), 1f)
-        setPadding(0, dp(5), 0, dp(6)) }
+        // Multiplier (not extra-only) spacing: extra is added only
+        // between lines, so the last line's descenders got no room
+        // and were clipped (header MQTT status). 1.25x scales every
+        // line box including the last; bottom padding is belt+braces
+        // for OEM Japanese fonts with tight descent metrics.
+        setLineSpacing(0f, 1.25f)
+        setPadding(0, dp(4), 0, dp(8)) }
     private fun button(s: String, primary: Boolean = false, onClick: () -> Unit) =
         Button(this).apply {
             text = s; isAllCaps = false
@@ -317,7 +324,10 @@ class MainActivity : Activity() {
         wifiScreen = false
         if (selectedDid == null) selectedDid = LeproClient.devices.firstOrNull()?.did
         header()
-        val statusLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val statusLine = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false; gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false; clipToPadding = false }
         statusLine.addView(text(
             "${LeproClient.account ?: ""} / MQTT: " + when {
                 LeproClient.connected -> "接続済み"
@@ -377,10 +387,21 @@ class MainActivity : Activity() {
         val currentColor = Protocol.leproHsvToColor(st?.optString("d5")) ?: 0x7FD4FF
 
         val c = cardView()
-        val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false; gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false; clipToPadding = false }
         titleRow.addView(text("${device.name}  ${device.series}", 18f, Color.WHITE, true).apply {
             layoutParams = LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { showRenameDialog(device) } })
+        titleRow.addView(Button(this).apply {
+            text = "✏ 名前変更"; isAllCaps = false; setTextColor(accent)
+            includeFontPadding = true; gravity = Gravity.CENTER
+            minHeight = dp(48); minimumHeight = dp(48)
+            setPadding(dp(10), dp(10), dp(10), dp(12))
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener { showRenameDialog(device) } })
         titleRow.addView(Switch(this).apply {
             updatingUi = true; isChecked = isOn == true; updatingUi = false
             setOnCheckedChangeListener { _, checked ->
@@ -400,7 +421,7 @@ class MainActivity : Activity() {
                         Protocol.pctToBrightness(brightnessPct), kelvin)) }
             }) })
         c.addView(text("色", 14f))
-        val swatches = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val swatches = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; isBaselineAligned = false }
         listOf(0xFFFFFF, 0xFFD9A0, 0xFF8C42, 0xFF4040, 0xFF6FB5, 0xC44DFF,
             0x5A5AFF, 0x3DC8FF, 0x4DFF6A).forEach { col ->
             swatches.addView(View(this).apply {
@@ -456,6 +477,35 @@ class MainActivity : Activity() {
         updateOverlay()
     }
 
+    private fun showRenameDialog(device: Device) {
+        val nameInput = input("ライトの名前").apply {
+            setText(device.name); setSelection(device.name.length) }
+        AlertDialog.Builder(this)
+            .setTitle("ライトの名前を変更")
+            .setView(nameInput)
+            .setPositiveButton("保存") { _, _ ->
+                val newName = nameInput.text.toString().trim()
+                if (newName.isEmpty()) {
+                    Toast.makeText(this, "名前を入力してください",
+                        Toast.LENGTH_SHORT).show(); return@setPositiveButton }
+                if (newName.length > 30) {
+                    Toast.makeText(this, "名前は30文字以内にしてください",
+                        Toast.LENGTH_SHORT).show(); return@setPositiveButton }
+                thread {
+                    try {
+                        LeproClient.renameDevice(device, newName)
+                        runOnUiThread {
+                            Toast.makeText(this, "名前を変更しました: $newName",
+                                Toast.LENGTH_SHORT).show(); showMain() }
+                    } catch (e: Exception) { runOnUiThread {
+                        Toast.makeText(this, "名前変更に失敗: ${e.message}",
+                            Toast.LENGTH_LONG).show() } }
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
     private fun command(did: String, values: Map<String, Any>) {
         AnimService.stop(this)
         thread {
@@ -470,8 +520,8 @@ class MainActivity : Activity() {
         val c = cardView()
         c.addView(text("🎬 アニメーション", 18f, Color.WHITE, true))
         c.addView(text("プリセット", 13f, muted))
-        val presetRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val presetRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val presetRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; isBaselineAligned = false }
+        val presetRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; isBaselineAligned = false }
         Presets.all().forEachIndexed { i, preset ->
             val b = Button(this).apply {
                 text = preset.name; isAllCaps = false; setTextColor(Color.WHITE)
@@ -499,7 +549,8 @@ class MainActivity : Activity() {
             stepsBox.removeAllViews()
             editorSteps.forEachIndexed { index, step ->
                 val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    isBaselineAligned = false; clipChildren = false; clipToPadding = false }
                 row.addView(View(this).apply {
                     setBackgroundColor(step.color or 0xFF000000.toInt())
                     layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
@@ -507,6 +558,8 @@ class MainActivity : Activity() {
                     setOnClickListener { cycleColor(step); renderSteps() } })
                 val dur = EditText(this).apply {
                     setText(step.duration.toString()); setTextColor(Color.WHITE)
+                    includeFontPadding = true
+                    setPadding(dp(6), dp(8), dp(6), dp(10))
                     inputType = InputType.TYPE_CLASS_NUMBER or
                         InputType.TYPE_NUMBER_FLAG_DECIMAL
                     layoutParams = LinearLayout.LayoutParams(dp(70),
@@ -514,16 +567,23 @@ class MainActivity : Activity() {
                 row.addView(dur); row.addView(text("秒", 13f, muted))
                 val bright = EditText(this).apply {
                     setText(step.brightness.toInt().toString()); setTextColor(Color.WHITE)
+                    includeFontPadding = true
+                    setPadding(dp(6), dp(8), dp(6), dp(10))
                     inputType = InputType.TYPE_CLASS_NUMBER
                     layoutParams = LinearLayout.LayoutParams(dp(60),
                         ViewGroup.LayoutParams.WRAP_CONTENT) }
                 row.addView(bright); row.addView(text("%", 13f, muted))
                 val fadeSwitch = Switch(this).apply {
                     text = "フェード"; setTextColor(Color.WHITE); isChecked = step.fade
+                    includeFontPadding = true
+                    setPadding(dp(4), dp(8), dp(4), dp(10))
                     setOnCheckedChangeListener { _, v -> step.fade = v } }
                 row.addView(fadeSwitch)
                 row.addView(Button(this).apply {
                     text = "✕"; setTextColor(0xFFFF8A8A.toInt())
+                    includeFontPadding = true; gravity = Gravity.CENTER
+                    minHeight = dp(48); minimumHeight = dp(48)
+                    setPadding(dp(12), dp(10), dp(12), dp(12))
                     setBackgroundColor(Color.TRANSPARENT)
                     setOnClickListener {
                         syncSteps(stepsBox)
@@ -539,6 +599,8 @@ class MainActivity : Activity() {
             editorSteps.add(AnimStep(0x7FD4FF, 80.0, 2.0, true)); renderSteps() })
         val loopSwitch = Switch(this).apply {
             text = "ループ"; setTextColor(Color.WHITE); isChecked = editorLoop
+            includeFontPadding = true
+            setPadding(dp(4), dp(8), dp(4), dp(10))
             setOnCheckedChangeListener { _, v -> editorLoop = v } }
         c.addView(loopSwitch)
         c.addView(text("速度", 13f, muted))
@@ -567,7 +629,8 @@ class MainActivity : Activity() {
         if (saved.isNotEmpty()) {
             c.addView(text("保存済み", 13f, muted))
             saved.forEach { anim ->
-                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
+                    isBaselineAligned = false; gravity = Gravity.CENTER_VERTICAL }
                 row.addView(Button(this).apply {
                     text = "▶ ${anim.name}"; isAllCaps = false; setTextColor(Color.WHITE)
                     includeFontPadding = true; gravity = Gravity.CENTER
@@ -579,6 +642,9 @@ class MainActivity : Activity() {
                     setOnClickListener { startAnim(did, anim) } })
                 row.addView(Button(this).apply {
                     text = "削除"; setTextColor(0xFFFF8A8A.toInt())
+                    includeFontPadding = true; gravity = Gravity.CENTER
+                    minHeight = dp(48); minimumHeight = dp(48)
+                    setPadding(dp(12), dp(10), dp(12), dp(12))
                     setBackgroundColor(Color.TRANSPARENT)
                     setOnClickListener {
                         val rest = animations().filter { it.name != anim.name }

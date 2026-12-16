@@ -27,7 +27,8 @@ import javax.net.ssl.*
 
 class LeproException(message: String) : Exception(message)
 
-data class Device(val did: String, val name: String, val series: String)
+data class Device(val did: String, val name: String, val series: String,
+                  val fid: String = "")
 
 /** REST + MQTT client, ported from the web client's app.py. */
 object LeproClient {
@@ -254,10 +255,29 @@ object LeproClient {
                     .firstNotNullOfOrNull { d.optString(it).trim().ifEmpty { null } }
                     ?: "Lepro Device"
                 out[did] = Device(did, name,
-                    d.optString("series", d.optString("pid", "")).trim().uppercase())
+                    d.optString("series", d.optString("pid", "")).trim().uppercase(),
+                    fid)
             }
         }
         return out.values.toList()
+    }
+
+    /**
+     * Rename a device in the Lepro cloud (official app:
+     * PUT /device/info/did/{did}, form fields fid/name/timestamp;
+     * verified against DeviceApi in the official APK). The new name
+     * is visible in the official app too. Blocking: call off UI thread.
+     */
+    fun renameDevice(device: Device, newName: String) {
+        val name = newName.trim()
+        require(name.isNotEmpty()) { "名前を入力してください" }
+        require(name.length <= 30) { "名前は30文字以内にしてください" }
+        val fid = device.fid.ifEmpty { primaryFid() }
+        request("PUT", "/device/info/did/${device.did}", mapOf(
+            "fid" to fid, "name" to name,
+            "timestamp" to (System.currentTimeMillis() / 1000).toString()),
+            allowEmpty = true)
+        refreshDevices()
     }
 
     fun logout() {
