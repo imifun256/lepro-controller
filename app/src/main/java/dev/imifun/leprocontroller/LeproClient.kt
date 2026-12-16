@@ -2,6 +2,7 @@ package dev.imifun.leprocontroller
 
 import android.content.Context
 import android.util.Base64
+import android.util.Log
 import org.eclipse.paho.client.mqttv3.*
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -42,9 +43,30 @@ object LeproClient {
     private var secret: String? = null
     @Volatile private var mqtt: MqttClient? = null
     @Volatile private var lastLoginAttempt = 0L
-    @Volatile private var connectingSince = 0L
     @Volatile private var sessionGen = 0
-    @Volatile private var mqttRetryCount = 0
+    /** Set when the cloud tells us the session was taken over / expired;
+     *  the supervisor then re-logs in with the stored credentials. */
+    @Volatile private var authExpired = false
+    @Volatile private var lastReloginAttempt = 0L
+    @Volatile private var reloginBackoffMs = 60_000L
+    private val supervisorRunning =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var supervisorThread: Thread? = null
+    /** Recent status transitions, newest last; shown in the UI so a
+     *  screenshot is enough to diagnose a stuck connection. */
+    val statusLog = CopyOnWriteArrayList<String>()
+    @Volatile var lastTransition: String? = null
+        private set
+
+    private fun logStatus(msg: String) {
+        val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.JAPAN)
+            .format(java.util.Date())
+        val line = "$t $msg"
+        Log.i("LeproClient", line)
+        lastTransition = line
+        statusLog.add(line)
+        while (statusLog.size > 30) statusLog.removeAt(0)
+    }
     /** Retained so MQTT can be restarted after activity recreation /
      *  connection loss without a full re-login. */
     @Volatile private var mqttInfo: JSONObject? = null
@@ -160,9 +182,10 @@ object LeproClient {
         devices.clear(); devices.addAll(devs)
         synchronized(state) { state.clear(); devs.forEach { state[it.did] = JSONObject() } }
         error = null
-        try { startMqtt(context, mqttInfo) } catch (e: Exception) {
-            error = "MQTTセットアップに失敗しました: ${e.message}"
-        }
+        authExpired = false
+        this.mqttInfo = mqttInfo
+        logStatus("ログイン成功、MQTT接続を開始")
+        ensureConnected(context)
         notifyChange()
     }
 
@@ -243,8 +266,10 @@ object LeproClient {
         sessionGen++
         val client = mqtt
         mqtt = null; connected = false; connecting = false; mqttInfo = null
+        authExpired = false; reloginBackoffMs = 60_000L
         token = null; secret = null
         account = null; devices.clear()
+        supervisorThread?.interrupt()
         synchronized(state) { state.clear() }
         if (client != null) mqttExecutor.execute {
             try { client.disconnect(2000) } catch (e: Exception) { }
@@ -260,7 +285,7 @@ object LeproClient {
         // Authenticate only on the active API origin (same policy as web client).
         if (url.protocol == "https" && url.host == host)
             headers().forEach { (k, v) -> conn.setRequestProperty(k, v) }
-        conn.connectTimeout = 20000; conn.readTimeout = 20000
+        conn.connectTimeout = 10000; conn.readTimeout = 10000
         val text = BufferedReader(InputStreamReader(conn.inputStream)).readText()
         if (!text.contains("-----BEGIN")) throw LeproException("MQTT証明書データが不正です")
         return text
@@ -321,34 +346,173 @@ object LeproClient {
     }
 
     /**
-     * (Re)start MQTT if not connected/connecting. Called on activity
-     * start (process may have survived with account set but MQTT dead)
-     * and from the 状態更新 button. Failures are surfaced via [error],
-     * never swallowed.
+     * Make sure the MQTT supervisor loop is running. The supervisor is
+     * the ONLY place that creates MQTT clients and reconnects: Paho's
+     * automaticReconnect is disabled, because combining it with our own
+     * retries created two clients with the same clientId that kept
+     * kicking each other off the broker (header stuck at 接続中…,
+     * watchdog never firing because every connectionLost refreshed
+     * its timestamp). Retries are uncapped with backoff capped at 30s,
+     * so the connection self-heals without the 状態更新 button.
      */
     fun ensureConnected(context: Context) {
         appContext = context.applicationContext
-        if (connected || connecting) return
-        val info = mqttInfo
-        if (account == null || info == null) {
-            error = "セッションが切れています。ログアウトして再ログインしてください" +
-                "（Web版や公式アプリでログインすると、こちらが切れる場合があります）"
-            notifyChange(); return
+        if (account == null) return
+        if (connected && mqtt?.isConnected == true) return
+        if (supervisorRunning.compareAndSet(false, true)) {
+            val t = Thread { supervisorLoop() }
+            t.isDaemon = true; t.name = "lepro-mqtt-supervisor"
+            supervisorThread = t; t.start()
+        } else {
+            supervisorThread?.interrupt() // wake it to retry now
         }
-        connecting = true; connectingSince = System.currentTimeMillis()
-        error = null; notifyChange()
-        Thread {
-            try { startMqtt(context.applicationContext, info) }
-            catch (e: Exception) {
-                connecting = false
-                error = "MQTTセットアップに失敗しました: ${e.message}"
-                notifyChange()
-            }
-        }.apply { isDaemon = true; name = "lepro-mqtt-setup" }.start()
     }
 
-    private fun startMqtt(context: Context, info: JSONObject) {
-        mqttInfo = info; appContext = context.applicationContext
+    /**
+     * Truthful status check, called periodically while the UI is in
+     * the foreground and on resume: if our flag says connected but the
+     * socket is dead, say so and let the supervisor reconnect.
+     */
+    fun healthCheck(context: Context) {
+        appContext = context.applicationContext
+        if (account == null) return
+        if (connected && mqtt?.isConnected != true) {
+            connected = false
+            logStatus("ヘルスチェック: 接続フラグと実ソケットが不一致、再接続")
+            notifyChange()
+        }
+        if (!connected) ensureConnected(context)
+    }
+
+    private fun supervisorLoop() {
+        var backoffMs = 2_000L
+        try {
+            while (account != null) {
+                if (connected && mqtt?.isConnected == true) {
+                    backoffMs = 2_000L
+                    sleepQuiet(5_000)
+                    continue
+                }
+                if (connected) { // flag/socket mismatch
+                    connected = false
+                    logStatus("接続が切れていたため再接続")
+                    notifyChange()
+                }
+                val ctx = appContext
+                if (ctx == null) { sleepQuiet(1_000); continue }
+                if (authExpired) {
+                    if (!tryRelogin(ctx)) {
+                        connecting = true
+                        sleepQuiet(minOf(reloginBackoffMs, 30_000L))
+                        continue
+                    }
+                    // login() refreshed mqttInfo/account; fall through
+                    // to a connect attempt in this same loop.
+                }
+                val info = mqttInfo
+                if (info == null) {
+                    // Logged in but no MQTT info (should not happen):
+                    // treat as expired session and re-login.
+                    authExpired = true
+                    continue
+                }
+                connecting = true; notifyChange()
+                val gen = ++sessionGen
+                try {
+                    connectOnce(ctx, info, gen)
+                    if (gen != sessionGen || account == null) {
+                        // Logged out / superseded mid-connect.
+                        disconnectQuietly(mqtt)
+                        continue
+                    }
+                    connected = true; connecting = false; error = null
+                    backoffMs = 2_000L
+                    logStatus("MQTT接続済み")
+                    notifyChange()
+                } catch (e: Exception) {
+                    if (gen != sessionGen || account == null) continue
+                    connected = false
+                    val reason = e.message ?: e.javaClass.simpleName
+                    if (isAuthFailure(reason)) {
+                        authExpired = true
+                        error = "セッションが切れたため再ログインします: $reason"
+                        logStatus("MQTT認証失敗、再ログインへ: $reason")
+                    } else {
+                        error = "MQTT接続に失敗しました（自動で再試行中）: $reason"
+                        logStatus("MQTT接続失敗、${backoffMs / 1000}秒後に再試行: $reason")
+                    }
+                    notifyChange()
+                    sleepQuiet(backoffMs)
+                    backoffMs = minOf(30_000L, backoffMs * 2)
+                }
+            }
+        } finally {
+            connecting = false
+            supervisorRunning.set(false)
+            supervisorThread = null
+            // Race guard: a login may have happened while we exited.
+            val ctx = appContext
+            if (account != null && !connected && ctx != null)
+                ensureConnected(ctx)
+        }
+    }
+
+    private fun sleepQuiet(ms: Long) {
+        try { Thread.sleep(ms) } catch (e: InterruptedException) { }
+    }
+
+    private fun isAuthFailure(reason: String): Boolean =
+        reason.contains("auth", true) ||
+            reason.contains("not authorized", true) ||
+            reason.contains("401") || reason.contains("認証")
+
+    /**
+     * Re-login with stored credentials after session expiry/takeover.
+     * Cooldown grows (60s -> 5min -> 15min cap) so we never ping-pong
+     * rapidly with the official app, and the 20s login guard in
+     * login() still applies (rate limit code -905).
+     */
+    private fun tryRelogin(ctx: Context): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - lastReloginAttempt < reloginBackoffMs) return false
+        val cred = Store.loadCredentials(ctx)
+        if (cred == null) {
+            error = "セッションが切れています。ログアウトして再ログインしてください"
+            connecting = false; notifyChange()
+            sleepQuiet(30_000)
+            return false
+        }
+        lastReloginAttempt = now
+        reloginBackoffMs = minOf(15 * 60_000L, reloginBackoffMs * 5)
+        logStatus("保存済み認証情報で再ログイン中…")
+        connecting = true; notifyChange()
+        return try {
+            login(ctx, cred.first, cred.second, cred.third)
+            reloginBackoffMs = 60_000L
+            true
+        } catch (e: Exception) {
+            error = "再ログインに失敗しました（自動で再試行中）: ${e.message}"
+            logStatus("再ログイン失敗: ${e.message}")
+            notifyChange()
+            false
+        }
+    }
+
+    private fun disconnectQuietly(client: MqttClient?) {
+        if (client == null) return
+        try { client.disconnect(2000) } catch (e: Exception) { }
+        try { client.close() } catch (e: Exception) { }
+    }
+
+    /**
+     * One synchronous connect attempt on the supervisor thread:
+     * disconnect any previous client first (same clientId must never
+     * exist twice), connect, subscribe, query state. Throws on
+     * failure; the supervisor handles backoff/retry.
+     */
+    private fun connectOnce(context: Context, info: JSONObject, gen: Int) {
+        val old = mqtt; mqtt = null
+        disconnectQuietly(old)
         val rootPem = fetchPem(info.getString("root"))
         val certPem = fetchPem(info.getString("cert"))
         val keyPem = context.assets.open("mqtt_client_key.pem")
@@ -368,56 +532,25 @@ object LeproClient {
         val client = MqttClient(
             "ssl://${info.getString("host")}:${info.getInt("port")}",
             "lepro-app-$secret", org.eclipse.paho.client.mqttv3.persist.MemoryPersistence())
-        val gen = ++sessionGen
-        val old = mqtt
-        if (old != null && old !== client) mqttExecutor.execute {
-            try { old.disconnect(2000) } catch (e: Exception) { }
-            try { old.close() } catch (e: Exception) { }
-        }
         client.setCallback(object : MqttCallbackExtended {
             override fun connectComplete(reconnect: Boolean, serverURI: String?) {
-                // Runs on Paho's callback thread: only flip flags and hand
-                // the blocking subscribe/query work to mqttExecutor.
-                // Subscribing here directly deadlocks (SUBACK is processed
-                // by this same thread).
-                connected = true; connecting = false; error = null
-                mqttRetryCount = 0
-                mqttExecutor.execute {
-                    if (gen != sessionGen) return@execute
-                    var subError: String? = null
-                    devices.forEach { d ->
-                        Protocol.subscriptionTopics(d.did).forEach {
-                            try { client.subscribe(it, 0) }
-                            catch (e: Exception) { subError = e.message } }
-                        publishNow(client, Protocol.topicGet(d.did), Protocol.getPayload())
-                    }
-                    secret?.let {
-                        try { client.subscribe("le/$it/act/app/exe", 0) }
-                        catch (e: Exception) { subError = e.message } }
-                    if (subError != null && gen == sessionGen) {
-                        error = "状態の購読に失敗しました: $subError"
-                        notifyChange()
-                    }
-                }
-                notifyChange()
+                // Flags/subscribe are handled by the supervisor after
+                // connect() returns; subscribing here would deadlock
+                // (SUBACK is processed by this callback thread).
+                if (gen == sessionGen) logStatus("MQTT connectComplete")
             }
             override fun connectionLost(cause: Throwable?) {
+                if (gen != sessionGen) return // stale client: ignore
                 connected = false
-                if (gen == sessionGen) {
-                    // automaticReconnect retries with backoff in Paho.
-                    connecting = true; connectingSince = System.currentTimeMillis()
-                    val reason = cause?.message ?: cause?.javaClass?.simpleName ?: "不明"
-                    error = if (reason.contains("auth", true) ||
-                        reason.contains("not authorized", true))
-                        "MQTT認証が切れました（別端末でのログインの可能性）。" +
-                            "ログアウトして再ログインしてください: $reason"
-                    else "MQTTが切断されました。再接続を試みています: $reason"
-                    startWatchdog(gen)
-                }
+                val reason = cause?.message ?: cause?.javaClass?.simpleName ?: "不明"
+                if (isAuthFailure(reason)) authExpired = true
+                error = "MQTTが切断されました。再接続を試みています: $reason"
+                logStatus("MQTT切断: $reason")
                 notifyChange()
+                supervisorThread?.interrupt() // reconnect promptly
             }
             override fun messageArrived(topic: String, message: MqttMessage) {
-                onMessage(topic, String(message.payload))
+                if (gen == sessionGen) onMessage(topic, String(message.payload))
             }
             override fun deliveryComplete(token: IMqttDeliveryToken?) { }
         })
@@ -425,57 +558,25 @@ object LeproClient {
             isCleanSession = true
             keepAliveInterval = 20
             connectionTimeout = 10
-            isAutomaticReconnect = true
+            // Supervisor owns reconnects; Paho auto-reconnect plus our
+            // retries created duelling clients with the same clientId.
+            isAutomaticReconnect = false
             socketFactory = ssl.socketFactory
         }
         mqtt = client
-        connecting = true; connectingSince = System.currentTimeMillis()
-        startWatchdog(gen)
-        mqttExecutor.execute {
-            try { client.connect(opts) } catch (e: Exception) {
-                if (gen == sessionGen) {
-                    connecting = false
-                    error = "MQTT接続に失敗しました: ${e.message}"
-                    notifyChange()
-                    scheduleMqttRetry(gen)
-                }
-            }
+        logStatus("MQTT接続試行中…")
+        client.connect(opts) // blocks supervisor thread, max ~10s
+        var subError: String? = null
+        devices.forEach { d ->
+            Protocol.subscriptionTopics(d.did).forEach {
+                try { client.subscribe(it, 0) }
+                catch (e: Exception) { subError = e.message } }
+            publishNow(client, Protocol.topicGet(d.did), Protocol.getPayload())
         }
-    }
-
-    /** If still connecting after 15s, surface an error instead of hanging. */
-    private fun startWatchdog(gen: Int) {
-        val since = connectingSince
-        Thread {
-            try { Thread.sleep(15000) } catch (e: InterruptedException) { return@Thread }
-            if (gen == sessionGen && connecting && !connected &&
-                connectingSince == since) {
-                connecting = false
-                error = "MQTT接続がタイムアウトしました（15秒）。自動で再接続します…"
-                notifyChange()
-                scheduleMqttRetry(gen)
-            }
-        }.apply { isDaemon = true; name = "lepro-mqtt-watchdog" }.start()
-    }
-
-    /**
-     * Automatic MQTT retry with backoff (max 5), so the user never has
-     * to press 状態更新 to get from 接続中 to 接続済み. Stops when the
-     * session changes (logout / new login) or after success.
-     */
-    private fun scheduleMqttRetry(gen: Int) {
-        if (mqttRetryCount >= 5) return
-        val attempt = ++mqttRetryCount
-        val delayMs = minOf(15000L, 2000L * attempt)
-        Thread {
-            try { Thread.sleep(delayMs) } catch (e: InterruptedException) {
-                return@Thread }
-            val ctx = appContext ?: return@Thread
-            if (gen == sessionGen && !connected && account != null) {
-                connecting = false
-                ensureConnected(ctx)
-            }
-        }.apply { isDaemon = true; name = "lepro-mqtt-retry" }.start()
+        secret?.let {
+            try { client.subscribe("le/$it/act/app/exe", 0) }
+            catch (e: Exception) { subError = e.message } }
+        if (subError != null) throw LeproException("状態の購読に失敗しました: $subError")
     }
 
     private fun publishNow(client: MqttClient, topic: String, payload: String) {
@@ -489,8 +590,16 @@ object LeproClient {
         if (topic == "le/$secret/act/app/exe") {
             val action = payload.optJSONObject("d")?.optString("action")
             if (!action.isNullOrEmpty()) {
-                error = "別端末でログインされたためセッションが切れた可能性があります。再ログインしてください"
+                // Session taken over elsewhere: supervisor re-logs in
+                // with stored credentials (with growing cooldown).
+                authExpired = true
+                connected = false
+                error = "別端末でログインされたため、再ログインします…"
+                logStatus("別端末ログインを検知、再ログインへ")
                 notifyChange()
+                val c = mqtt; mqtt = null
+                mqttExecutor.execute { disconnectQuietly(c) }
+                supervisorThread?.interrupt()
             }
             return
         }

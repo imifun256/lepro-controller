@@ -1,0 +1,3 @@
+- Fix MQTT stuck at "connecting": single supervisor owns reconnects (no duelling clients), uncapped backoff retry, periodic health check, automatic re-login on session expiry
+- Fix loading overlay disappearing while disconnected
+- Show last connection status transition in the header

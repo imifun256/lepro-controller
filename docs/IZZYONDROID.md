@@ -1,6 +1,6 @@
 # IzzyOnDroid inclusion — status and submission text
 
-Status: **not submitted**. Metadata prepared in `fastlane/metadata/android/`
+Status: **not submitted — maintainer decided not to pursue IzzyOnDroid inclusion (2026-12-16)**. Kept for reference; fastlane metadata is retained as it is reusable elsewhere. Metadata prepared in `fastlane/metadata/android/`
 (en-US + ja-JP: title, short/full description, icon, changelog for
 versionCode 12). Screenshots are still missing (maintainer retake pending:
 existing screenshots contain an email address / SSID).

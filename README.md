@@ -27,7 +27,11 @@ Wi-Fiペアリングをこのアプリだけで行えます。
 - **Wi-Fi設定（ペアリング）**：BLEスキャンでペアリング中の電球を見つけ、
   SSID／パスワードを送ってアカウントに登録まで行う（新方式の電球のみ。後述）
 
-## インストール（ObtainX）
+## インストール（Obtainium / ObtainX）
+
+<a href="https://apps.obtainium.imranr.dev/redirect.html?r=obtainium://add/https://github.com/imifun256/lepro-controller"><img src="docs/badge_obtainium.png" alt="Get it on Obtainium" width="161"></a>
+
+スマホで上のバッジをタップすると、Obtainiumの「アプリを追加」にこのリポジトリが入力された状態で開きます（ObtainXでも同じURLを手動追加できます）。
 
 1. [ObtainX](https://github.com/bikram-agarwal/ObtainX)（またはObtainium）をインストール
 2. 「アプリを追加」でこのリポジトリのURLを入力：

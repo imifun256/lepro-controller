@@ -29,7 +29,11 @@ animations, and BLE Wi-Fi pairing — no official app needed.
   sends SSID/password, and registers the bulb to your account
   (newer bulbs only, see below)
 
-## Install (ObtainX / Obtainium)
+## Install (Obtainium / ObtainX)
+
+<a href="https://apps.obtainium.imranr.dev/redirect.html?r=obtainium://add/https://github.com/imifun256/lepro-controller"><img src="docs/badge_obtainium.png" alt="Get it on Obtainium" width="161"></a>
+
+Tap the badge on your phone to open Obtainium's Add App screen pre-filled with this repository (in ObtainX, add the same URL manually).
 
 1. Install [ObtainX](https://github.com/bikram-agarwal/ObtainX) (or Obtainium)
 2. Add this repository URL: `https://github.com/imifun256/lepro-controller`

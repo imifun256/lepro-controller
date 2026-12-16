@@ -39,6 +39,7 @@ class MainActivity : Activity() {
     private var authStatus = "ログイン中…"
     private var authGen = 0
     private var overlaySignature = ""
+    private var lastStatusSig = ""
     private var wifiScreen = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -58,6 +59,15 @@ class MainActivity : Activity() {
             // the throttled full rebuild below. updateOverlay() is cheap
             // and no-ops when the displayed state is unchanged.
             runOnUiThread { updateOverlay() }
+            // Connection-status changes rebuild immediately so the
+            // header never lags behind the overlay (接続中… stuck).
+            val sig = "${LeproClient.connected}|${LeproClient.connecting}|" +
+                "${LeproClient.error ?: ""}"
+            if (sig != lastStatusSig) {
+                lastStatusSig = sig
+                runOnUiThread { if (LeproClient.account != null &&
+                    currentFocus !is EditText && !wifiScreen) showMain() }
+            }
             // Throttle rebuilds: MQTT state reports can arrive several
             // times per second during animations. Called from MQTT and
             // worker threads, so the throttle must be atomic.
@@ -90,11 +100,28 @@ class MainActivity : Activity() {
         }
     }
 
+    private val healthHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val healthTick = object : Runnable {
+        override fun run() {
+            // Periodic truthful health check while in foreground:
+            // catches dead sockets / stuck 接続中… without user action.
+            LeproClient.healthCheck(this@MainActivity)
+            updateOverlay()
+            healthHandler.postDelayed(this, 10_000)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        if (LeproClient.account != null && !LeproClient.connected)
-            LeproClient.ensureConnected(this)
+        LeproClient.healthCheck(this)
         if (::overlay.isInitialized) updateOverlay()
+        healthHandler.removeCallbacks(healthTick)
+        healthHandler.postDelayed(healthTick, 10_000)
+    }
+
+    override fun onPause() {
+        healthHandler.removeCallbacks(healthTick)
+        super.onPause()
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -199,12 +226,11 @@ class MainActivity : Activity() {
             (LeproClient.account != null && !LeproClient.connected))
         if (!show) {
             overlaySignature = ""
-            if (overlay.visibility == View.VISIBLE) {
-                overlay.animate().cancel()
-                overlay.animate().alpha(0f).setDuration(200)
-                    .withEndAction { overlay.visibility = View.GONE; overlay.alpha = 1f }
-                    .start()
-            }
+            // Instant hide, no fade-out: the old fade raced with a
+            // quick disconnect (show during fade-out left the overlay
+            // GONE while header said 接続中… and controls were exposed).
+            overlay.animate().cancel()
+            overlay.visibility = View.GONE; overlay.alpha = 1f
             return
         }
         val connecting = authenticating || LeproClient.connecting
@@ -214,18 +240,19 @@ class MainActivity : Activity() {
             LeproClient.connecting -> "接続中…"
             else -> "未接続" }
         val sig = "$status|${err ?: ""}|$connecting"
-        if (sig == overlaySignature && overlay.visibility == View.VISIBLE) return
+        if (sig == overlaySignature && overlay.visibility == View.VISIBLE &&
+            overlay.alpha == 1f) return
         overlaySignature = sig
         overlayStatus.text = status
         overlaySpinner.visibility = if (connecting) View.VISIBLE else View.GONE
         overlayError.text = if (err.isNullOrEmpty()) "" else "⚠ $err"
         overlayError.visibility = if (err.isNullOrEmpty()) View.GONE else View.VISIBLE
         overlayRetry.visibility = if (connecting) View.GONE else View.VISIBLE
-        if (overlay.visibility != View.VISIBLE) {
-            overlay.animate().cancel()
-            overlay.alpha = 0f; overlay.visibility = View.VISIBLE
-            overlay.animate().alpha(1f).setDuration(200).start()
-        }
+        // Always force fully visible when showing (no fade state can
+        // leave it transparent/gone while disconnected).
+        overlay.animate().cancel()
+        overlay.alpha = 1f; overlay.visibility = View.VISIBLE
+        overlay.bringToFront()
     }
 
     private fun doLogout() {
@@ -317,6 +344,8 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF22345A.toInt())
             setOnClickListener { doLogout() } })
         root.addView(statusLine)
+        LeproClient.lastTransition?.let {
+            root.addView(text(it, 11f, muted)) }
         LeproClient.error?.let { root.addView(text("⚠ $it", 14f, 0xFFFF8A8A.toInt())) }
         AnimService.currentName?.let {
             root.addView(text("▶ アニメーション実行中: $it", 14f, accent)) }
