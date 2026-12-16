@@ -90,15 +90,28 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (LeproClient.account != null && !LeproClient.connected)
+            LeproClient.ensureConnected(this)
+        if (::overlay.isInitialized) updateOverlay()
+    }
+
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun text(s: String, size: Float = 15f, color: Int = Color.WHITE,
                      bold: Boolean = false) = TextView(this).apply {
         text = s; textSize = size; setTextColor(color)
         if (bold) setTypeface(typeface, Typeface.BOLD)
-        setPadding(0, dp(4), 0, dp(4)) }
+        includeFontPadding = true
+        setLineSpacing(dp(2).toFloat(), 1f)
+        setPadding(0, dp(5), 0, dp(6)) }
     private fun button(s: String, primary: Boolean = false, onClick: () -> Unit) =
         Button(this).apply {
             text = s; isAllCaps = false
+            includeFontPadding = true
+            gravity = Gravity.CENTER
+            minHeight = dp(52); minimumHeight = dp(52)
+            setPadding(dp(16), dp(12), dp(16), dp(14))
             setTextColor(if (primary) 0xFF06283D.toInt() else Color.WHITE)
             background = GradientDrawable().apply {
                 cornerRadius = dp(10).toFloat()
@@ -124,7 +137,8 @@ class MainActivity : Activity() {
             InputType.TYPE_TEXT_VARIATION_PASSWORD
         background = GradientDrawable().apply {
             cornerRadius = dp(10).toFloat(); setColor(0xFF0E1930.toInt()) }
-        setPadding(dp(12), dp(10), dp(12), dp(10))
+        includeFontPadding = true
+        setPadding(dp(12), dp(12), dp(12), dp(14))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { topMargin = dp(6); bottomMargin = dp(6) } }
@@ -286,6 +300,9 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
         statusLine.addView(Button(this).apply {
             text = "状態更新"; isAllCaps = false; setTextColor(Color.WHITE)
+            includeFontPadding = true; gravity = Gravity.CENTER
+            minHeight = dp(48); minimumHeight = dp(48)
+            setPadding(dp(14), dp(10), dp(14), dp(12))
             setBackgroundColor(0xFF22345A.toInt())
             setOnClickListener {
                 if (LeproClient.connected)
@@ -294,6 +311,9 @@ class MainActivity : Activity() {
             } })
         statusLine.addView(Button(this).apply {
             text = "ログアウト"; isAllCaps = false; setTextColor(0xFFFF8A8A.toInt())
+            includeFontPadding = true; gravity = Gravity.CENTER
+            minHeight = dp(48); minimumHeight = dp(48)
+            setPadding(dp(14), dp(10), dp(14), dp(12))
             setBackgroundColor(0xFF22345A.toInt())
             setOnClickListener { doLogout() } })
         root.addView(statusLine)
@@ -426,6 +446,9 @@ class MainActivity : Activity() {
         Presets.all().forEachIndexed { i, preset ->
             val b = Button(this).apply {
                 text = preset.name; isAllCaps = false; setTextColor(Color.WHITE)
+                includeFontPadding = true; gravity = Gravity.CENTER
+                minHeight = dp(52); minimumHeight = dp(52)
+                setPadding(dp(10), dp(12), dp(10), dp(14))
                 setBackgroundColor(0xFF22345A.toInt())
                 layoutParams = LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -501,7 +524,7 @@ class MainActivity : Activity() {
         fun editorAnimation(): Animation {
             syncSteps(stepsBox)
             return Animation(nameInput.text.toString().ifEmpty { "アニメーション" },
-                editorLoop, editorSpeed, 3.0,
+                editorLoop, editorSpeed, 5.0,
                 editorSteps.map { it.copy() }.toMutableList())
         }
         c.addView(button("▶ 再生", primary = true) { startAnim(did, editorAnimation()) })
@@ -518,6 +541,9 @@ class MainActivity : Activity() {
                 val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                 row.addView(Button(this).apply {
                     text = "▶ ${anim.name}"; isAllCaps = false; setTextColor(Color.WHITE)
+                    includeFontPadding = true; gravity = Gravity.CENTER
+                    minHeight = dp(52); minimumHeight = dp(52)
+                    setPadding(dp(12), dp(12), dp(12), dp(14))
                     setBackgroundColor(0xFF22345A.toInt())
                     layoutParams = LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -574,7 +600,13 @@ class MainActivity : Activity() {
         c.addView(text("⚠ リセットすると現在のWi-Fi設定が消えます。" +
             "設定し直す準備ができてから行ってください。Wi-Fiは2.4GHz帯のみ対応です。",
             13f, 0xFFFFD479.toInt()))
-        val status = text("", 14f, muted)
+        val status = text("", 14f, muted).apply {
+            setTextIsSelectable(true) }
+        val logLines = mutableListOf<String>()
+        fun log(msg: String) {
+            logLines.add(msg)
+            status.text = logLines.joinToString("\n")
+        }
         val deviceList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL }
         var selected: Provisioning.Found? = null
@@ -614,11 +646,16 @@ class MainActivity : Activity() {
             val pass = passInput.text.toString()
             if (found == null) { status.text = "先にスキャンして電球を選んでください"; return@button }
             if (ssid.isEmpty()) { status.text = "SSIDを入力してください"; return@button }
-            status.text = "設定中…"
+            logLines.clear()
+            log("設定開始: ${found.mac} pid=${found.pid} v${found.versionCode}")
             thread {
                 val result = Provisioning.provision(this, found, ssid, pass) { msg ->
-                    runOnUiThread { status.text = msg } }
-                runOnUiThread { status.text = result }
+                    runOnUiThread { log(msg) } }
+                runOnUiThread {
+                    log(result)
+                    if (result.startsWith("⚠"))
+                        log("↑ この画面のスクショを送ってくれれば原因を特定できます")
+                }
             }
         })
         c.addView(status)

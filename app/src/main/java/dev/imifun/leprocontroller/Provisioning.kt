@@ -172,7 +172,8 @@ object Provisioning {
     /** Split encrypted payload into frames; returns frames to last sn. */
     private fun fragment(cmd: Int, encrypted: ByteArray, mtu: Int,
                          startSn: Int): Pair<List<ByteArray>, Int> {
-        val capacity = maxOf(20, mtu - 13)
+        // ATT payload is mtu-3; frame header takes 10 of those bytes.
+        val capacity = maxOf(1, mtu - 13)
         if (encrypted.size <= capacity)
             return listOf(frame(0x50, startSn, cmd, encrypted)) to startSn
         val chunks = encrypted.toList().chunked(capacity)
@@ -422,10 +423,17 @@ object Provisioning {
             session.sessionKeyBytes = sessionKey(mac, random)
             val plain = be32(0x5a5aa5a5) + be32(session.mtu - 3) +
                 be32(random) + be32((System.currentTimeMillis() / 1000).toInt())
-            onProgress("デバイス情報を取得中…")
-            val infoResp = session.command(0x1000, plain, initialKey(mac),
-                SEARCH_IV) ?: return "⚠ デバイス情報の取得に失敗しました" +
-                "（ペアリングモードで青く点滅しているか確認）"
+            onProgress("デバイス情報を取得中… (MTU=${session.mtu})")
+            var infoResp = session.command(0x1000, plain, initialKey(mac),
+                SEARCH_IV)
+            if (infoResp == null) {
+                Thread.sleep(1000)
+                infoResp = session.command(0x1000, plain, initialKey(mac),
+                    SEARCH_IV)
+            }
+            if (infoResp == null) return "⚠ [手順: デバイス情報取得 cmd=0x1000] " +
+                "応答がありませんでした（MTU=${session.mtu}）。" +
+                "ペアリングモードで青く点滅しているか、スマホを電球に近づけて確認してください"
             val info = infoResp.plain
             if (info.size < 66) return "⚠ デバイス情報が短すぎます（${info.size}B）"
             val pid = readBe32(info, 4)
@@ -440,11 +448,12 @@ object Provisioning {
 
             onProgress("電球をbond中… (did=$did pid=$pid)")
             val bondResp = session.sessionCommand(0x1002, be32(0x5a5aa5a5) + be32(0))
-                ?: return "⚠ bond応答がありませんでした"
+                ?: return "⚠ [手順: bond cmd=0x1002] 応答がありませんでした (did=$did pid=$pid)"
             val bondResult = if (bondResp.plain.size >= 4)
                 readBe32(bondResp.plain, 0) else -1
+            onProgress("bond結果: result=$bondResult")
             if (bondResult != 0 && bondResult != 10)
-                return "⚠ 電球にbondを拒否されました（result=$bondResult）"
+                return "⚠ [手順: bond] 電球に拒否されました（result=$bondResult, did=$did pid=$pid）"
 
             onProgress("クラウドに登録中…")
             val fid = LeproClient.primaryFid()
@@ -459,16 +468,32 @@ object Provisioning {
                 // Roll back device bond like the official app.
                 try { session.sessionCommand(0x1004, be32(0x5a5aa5a5) + be32(0)) }
                 catch (_: Exception) { }
-                return "⚠ クラウド登録に失敗しました: ${e.message}"
+                return "⚠ [手順: クラウド登録 /device/bind] 失敗しました: ${e.message} (did=$did pid=$pid)"
             }
             val mqtt = bind.optJSONObject("mqtt")
-                ?: return "⚠ 登録応答にMQTT情報がありませんでした"
-            val domain = bind.optString("domain").ifEmpty {
-                LeproClient.apiHost ?: "" }
+                ?: return "⚠ [手順: クラウド登録] 登録応答にMQTT情報がありませんでした"
+            // Official app uses RegionEntity.apiDeviceHost as domain and
+            // strips "https://<apiDeviceHost>/" from root/cert URLs.
+            // Fall back to the root URL's own host, then bind domain.
+            val rootUrl = mqtt.optString("root")
+            val certUrl = mqtt.optString("cert")
+            fun urlHost(v: String): String? = try {
+                java.net.URL(v).host.ifEmpty { null } } catch (e: Exception) { null }
+            val domain = LeproClient.fetchApiDeviceHost()
+                ?: urlHost(rootUrl) ?: urlHost(certUrl)
+                ?: bind.optString("domain").ifEmpty { LeproClient.apiHost ?: "" }
+            onProgress("クラウド登録OK (domain=$domain)")
             fun stripPrefix(v: String): String {
                 val prefix = "https://$domain/"
-                return if (domain.isNotEmpty() && v.startsWith(prefix))
-                    v.removePrefix(prefix) else v
+                if (domain.isNotEmpty() && v.startsWith(prefix))
+                    return v.removePrefix(prefix)
+                // Generic: strip scheme+host, keep path suffix.
+                val h = urlHost(v)
+                if (h != null) {
+                    val p = "https://$h/"
+                    if (v.startsWith(p)) return v.removePrefix(p)
+                }
+                return v
             }
 
             onProgress("Wi-Fi設定を有効化中…")
@@ -490,22 +515,24 @@ object Provisioning {
             val json = JSONObject()
                 .put("domain", domain)
                 .put("domain_wss", domain)
-                .put("root", stripPrefix(mqtt.optString("root")))
-                .put("cert", stripPrefix(mqtt.optString("cert")))
+                .put("root", stripPrefix(rootUrl))
+                .put("cert", stripPrefix(certUrl))
                 .put("host", mqtt.optString("host"))
-                .put("port", mqtt.optString("port").toIntOrNull()
-                    ?: mqtt.optInt("port"))
+                // Official JSON has port as a STRING (Gson data class).
+                .put("port", mqtt.optString("port").ifEmpty {
+                    mqtt.optInt("port").toString() })
                 .put("ssid", ssid)
                 .put("pass", password)
             onProgress("Wi-Fi情報を電球へ送信中…")
             val wifiResp = session.sessionCommand(0x1008,
                 (json.toString() + "\u0000").toByteArray(Charsets.UTF_8),
                 timeoutSec = 15)
-                ?: return "⚠ Wi-Fi情報送信の応答がありませんでした"
+                ?: return "⚠ [手順: Wi-Fi情報送信 cmd=0x1008] 応答がありませんでした (domain=$domain)"
             val wifiResult = if (wifiResp.plain.size >= 4)
                 readBe32(wifiResp.plain, 0) else -1
+            onProgress("Wi-Fi情報送信結果: result=$wifiResult")
             if (wifiResult != 0)
-                return "⚠ 電球がWi-Fi情報を拒否しました（result=$wifiResult）"
+                return "⚠ [手順: Wi-Fi情報送信] 電球が拒否しました（result=$wifiResult, domain=$domain）"
 
             onProgress("電球がWi-Fiに接続するのを待っています…")
             val deadline = System.currentTimeMillis() + 90_000
@@ -525,9 +552,10 @@ object Provisioning {
                 if (lastState == 49) break
             }
             if (lastState != 49)
-                return "⚠ Wi-Fi情報は送れましたが、接続完了を確認できませんでした" +
-                    "（state=$lastState）。SSID/パスワードと2.4GHz帯か確認して、" +
-                    "少し待ってから状態更新してみてください"
+                return "⚠ [手順: 接続確認] Wi-Fi情報は送れましたが、接続完了を" +
+                    "確認できませんでした（state=$lastState, domain=$domain）。" +
+                    "state 44=ルーター接続中 / 45=ルーター接続済み / 46-48=クラウド接続中。" +
+                    "SSID/パスワードと2.4GHz帯か確認してください"
 
             onProgress("デバイス一覧を更新中…")
             repeat(6) {

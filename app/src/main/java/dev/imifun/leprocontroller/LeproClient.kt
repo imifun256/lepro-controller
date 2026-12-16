@@ -44,6 +44,7 @@ object LeproClient {
     @Volatile private var lastLoginAttempt = 0L
     @Volatile private var connectingSince = 0L
     @Volatile private var sessionGen = 0
+    @Volatile private var mqttRetryCount = 0
     /** Retained so MQTT can be restarted after activity recreation /
      *  connection loss without a full re-login. */
     @Volatile private var mqttInfo: JSONObject? = null
@@ -172,6 +173,24 @@ object LeproClient {
         request(method, path, data, allowEmpty = allowEmpty)
 
     val apiHost: String? get() = host
+
+    /**
+     * Device-facing API host (official app: RegionEntity.apiDeviceHost
+     * from the /user/region response). Used as domain/domain_wss in the
+     * provisioning Wi-Fi/MQTT JSON; root/cert URLs are under this host.
+     * Returns null if unavailable (caller falls back).
+     */
+    fun fetchApiDeviceHost(): String? {
+        val acct = account ?: return null
+        val savedHost = host
+        return try {
+            host = Protocol.REGION_DISCOVERY_HOST
+            val info = request("POST", "/user/region", mapOf(
+                "account" to acct,
+                "timestamp" to (System.currentTimeMillis() / 1000).toString()))
+            info.optString("apiDeviceHost").ifEmpty { null }
+        } catch (e: Exception) { null } finally { host = savedHost }
+    }
 
     fun primaryFid(): String {
         val families = request("GET",
@@ -362,6 +381,7 @@ object LeproClient {
                 // Subscribing here directly deadlocks (SUBACK is processed
                 // by this same thread).
                 connected = true; connecting = false; error = null
+                mqttRetryCount = 0
                 mqttExecutor.execute {
                     if (gen != sessionGen) return@execute
                     var subError: String? = null
@@ -417,6 +437,7 @@ object LeproClient {
                     connecting = false
                     error = "MQTT接続に失敗しました: ${e.message}"
                     notifyChange()
+                    scheduleMqttRetry(gen)
                 }
             }
         }
@@ -429,12 +450,32 @@ object LeproClient {
             try { Thread.sleep(15000) } catch (e: InterruptedException) { return@Thread }
             if (gen == sessionGen && connecting && !connected &&
                 connectingSince == since) {
-                connecting = false // allow 状態更新 to retry via ensureConnected
-                error = "MQTT接続がタイムアウトしました（15秒）。" +
-                    "ネットワークを確認して、状態更新を押すか再ログインしてください"
+                connecting = false
+                error = "MQTT接続がタイムアウトしました（15秒）。自動で再接続します…"
                 notifyChange()
+                scheduleMqttRetry(gen)
             }
         }.apply { isDaemon = true; name = "lepro-mqtt-watchdog" }.start()
+    }
+
+    /**
+     * Automatic MQTT retry with backoff (max 5), so the user never has
+     * to press 状態更新 to get from 接続中 to 接続済み. Stops when the
+     * session changes (logout / new login) or after success.
+     */
+    private fun scheduleMqttRetry(gen: Int) {
+        if (mqttRetryCount >= 5) return
+        val attempt = ++mqttRetryCount
+        val delayMs = minOf(15000L, 2000L * attempt)
+        Thread {
+            try { Thread.sleep(delayMs) } catch (e: InterruptedException) {
+                return@Thread }
+            val ctx = appContext ?: return@Thread
+            if (gen == sessionGen && !connected && account != null) {
+                connecting = false
+                ensureConnected(ctx)
+            }
+        }.apply { isDaemon = true; name = "lepro-mqtt-retry" }.start()
     }
 
     private fun publishNow(client: MqttClient, topic: String, payload: String) {
@@ -468,6 +509,21 @@ object LeproClient {
         // Async: publish can block on a stalled socket (ANR from UI thread).
         mqttExecutor.execute {
             publishNow(client, Protocol.topicGet(did), Protocol.getPayload()) }
+    }
+
+    /**
+     * Animation frame publish: synchronous QoS0 on the caller's thread
+     * (AnimService worker), bypassing mqttExecutor so frames are never
+     * queued behind other work or dropped unevenly. Latest-frame-wins
+     * is inherent: the service computes color from elapsed time.
+     */
+    fun commandFrame(did: String, values: Map<String, Any>) {
+        val client = mqtt
+        if (client == null || !connected)
+            throw LeproException("MQTT未接続です")
+        client.publish(Protocol.topicSet(did),
+            MqttMessage(Protocol.setPayload(values).toByteArray())
+                .apply { qos = 0 })
     }
 
     fun command(did: String, values: Map<String, Any>, quiet: Boolean = false) {

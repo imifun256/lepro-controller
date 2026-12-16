@@ -97,6 +97,7 @@ data class Animation(var name: String, var loop: Boolean = true, var speed: Doub
                 put("color", "#%06x".format(s.color and 0xFFFFFF))
                 put("brightness", s.brightness); put("duration", s.duration)
                 put("transition", if (s.fade) "fade" else "step")
+                put("ease", s.ease)
                 if (s.flicker) put("effect", "flicker")
             }) }
         })
@@ -112,7 +113,11 @@ data class Animation(var name: String, var loop: Boolean = true, var speed: Doub
                     Color.parseColor(s.optString("color", "#7fd4ff")),
                     s.optDouble("brightness", 100.0), s.optDouble("duration", 2.0),
                     s.optString("transition", "fade") == "fade",
-                    s.optString("effect") == "flicker"))
+                    s.optString("effect") == "flicker",
+                    // Default true only for old saved animations; presets
+                    // that need constant velocity set ease=false and it
+                    // must survive the JSON round-trip to AnimService.
+                    s.optBoolean("ease", true)))
             }
             return a
         }
@@ -125,7 +130,9 @@ object Presets {
             AnimStep(0x7FD4FF, 90.0, 3.0, true), AnimStep(0x7FD4FF, 15.0, 3.0, true))),
         Animation("虹色サイクル", rate = 5.0, steps = listOf(
             0xFF4040, 0xFF9A3D, 0xFFE93D, 0x4DFF6A, 0x3DC8FF, 0x5A5AFF, 0xC44DFF
-        ).map { AnimStep(it, 100.0, 2.5, true) }.toMutableList()),
+        // Linear (ease=false) + 4s/step: at 5fps the hue moves only
+        // ~2.5deg/frame with constant velocity (no pulsing at steps).
+        ).map { AnimStep(it, 100.0, 4.0, true, ease = false) }.toMutableList()),
         Animation("夕焼け", rate = 5.0, steps = mutableListOf(
             AnimStep(0xFFD9A0, 100.0, 6.0, true), AnimStep(0xFF8C42, 70.0, 6.0, true),
             AnimStep(0xD6455A, 40.0, 6.0, true), AnimStep(0x3A3A6E, 20.0, 6.0, true))),

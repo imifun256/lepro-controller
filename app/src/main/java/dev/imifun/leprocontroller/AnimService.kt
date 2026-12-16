@@ -43,7 +43,7 @@ class AnimService : Service() {
         val intervalMs = (1000.0 / rate).toLong()
         val totalMs = steps.sumOf { max(0.1, it.duration) / speed } * 1000.0
         try {
-            LeproClient.command(did, Protocol.onPayload(true))
+            LeproClient.commandFrame(did, Protocol.onPayload(true))
             val t0 = System.nanoTime()
             var frame = 0L
             var last: Map<String, Any>? = null
@@ -56,7 +56,10 @@ class AnimService : Service() {
                 val posMs = if (anim.loop) elapsedMs % totalMs else elapsedMs
                 val values = colorAt(steps, speed, posMs)
                 if (values != last) {
-                    LeproClient.command(did, values, quiet = true); last = values
+                    // Direct QoS0 publish on this thread: routing frames
+                    // through the shared MQTT executor queue added
+                    // variable delay and dropped frames unevenly.
+                    LeproClient.commandFrame(did, values); last = values
                 }
                 frame++
                 val deadlineMs = frame * intervalMs
