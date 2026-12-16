@@ -190,7 +190,13 @@ object Provisioning {
     data class Response(val cmd: Int, val ackSn: Int, val plain: ByteArray)
 
     /** Blocking GATT session; call from a background thread. */
-    class Session(private val context: Context, private val found: Found) {
+    class Session(private val context: Context, private val found: Found,
+                  private val onLog: (String) -> Unit = {}) {
+        private fun log(msg: String) { try { onLog(msg) } catch (_: Exception) { } }
+        private fun hexHead(b: ByteArray, n: Int = 16) =
+            b.take(n).joinToString("") { "%02x".format(it) } +
+                if (b.size > n) "…" else ""
+        @Volatile var initialKeyBytes: ByteArray? = null
         @Volatile private var gatt: BluetoothGatt? = null
         @Volatile private var writeChar: BluetoothGattCharacteristic? = null
         @Volatile var connected = false
@@ -199,7 +205,9 @@ object Provisioning {
         private val connectLatch = CountDownLatch(1)
         private val serviceLatch = CountDownLatch(1)
         private val mtuLatch = CountDownLatch(1)
-        private val descLatch = CountDownLatch(1)
+        @Volatile private var descLatch = CountDownLatch(1)
+        @Volatile private var descReadLatch = CountDownLatch(1)
+        @Volatile private var descReadValue: ByteArray? = null
         private val writeLatch = AtomicReference<CountDownLatch?>()
         val responses = LinkedBlockingQueue<Response>()
         @Volatile var sessionKeyBytes: ByteArray? = null
@@ -210,6 +218,7 @@ object Provisioning {
         private val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int,
                                                  newState: Int) {
+                log("GATT状態: status=$status newState=$newState")
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     connected = true; connectLatch.countDown()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
@@ -217,20 +226,39 @@ object Provisioning {
                 }
             }
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                log("サービス探索: status=$status")
                 writeChar = g.getService(SERVICE_UUID)
                     ?.getCharacteristic(WRITE_UUID)
                 serviceLatch.countDown()
             }
             override fun onMtuChanged(g: BluetoothGatt, mtuValue: Int,
                                       status: Int) {
+                log("MTU変更: mtu=$mtuValue status=$status")
                 mtu = mtuValue; mtuLatch.countDown()
             }
+            @Volatile var descStatus = -1
             override fun onDescriptorWrite(g: BluetoothGatt,
                                            d: BluetoothGattDescriptor,
-                                           status: Int) { descLatch.countDown() }
+                                           status: Int) {
+                log("CCCD書き込み完了: status=$status")
+                descStatus = status; descLatch.countDown() }
+            @Deprecated("deprecated in API 33")
+            override fun onDescriptorRead(g: BluetoothGatt,
+                                          d: BluetoothGattDescriptor,
+                                          status: Int) {
+                @Suppress("DEPRECATION") onDescRead(status, d.value) }
+            override fun onDescriptorRead(g: BluetoothGatt,
+                                          d: BluetoothGattDescriptor,
+                                          status: Int, value: ByteArray) {
+                onDescRead(status, value) }
+            private fun onDescRead(status: Int, value: ByteArray?) {
+                log("CCCD読み戻し: status=$status value=" +
+                    (value?.joinToString("") { "%02x".format(it) } ?: "null"))
+                descReadValue = value; descReadLatch.countDown() }
             override fun onCharacteristicWrite(g: BluetoothGatt,
                                                c: BluetoothGattCharacteristic,
                                                status: Int) {
+                log("書き込み完了コールバック: status=$status")
                 writeLatch.get()?.countDown() }
             @Deprecated("deprecated in API 33")
             override fun onCharacteristicChanged(g: BluetoothGatt,
@@ -243,8 +271,12 @@ object Provisioning {
 
         @SuppressLint("MissingPermission")
         fun connect(): String? {
-            gatt = found.device.connectGatt(context, false, callback,
-                BluetoothDevice.TRANSPORT_LE)
+            log("接続先: BLEアドレス=${found.device.address} 広告MAC=${found.mac} cipher=${found.cipher}")
+            gatt = if (Build.VERSION.SDK_INT >= 26)
+                found.device.connectGatt(context, false, callback,
+                    BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M)
+            else found.device.connectGatt(context, false, callback,
+                    BluetoothDevice.TRANSPORT_LE)
                 ?: return "BLE接続を開始できませんでした"
             if (!connectLatch.await(15, TimeUnit.SECONDS) || !connected)
                 return "電球にBLE接続できませんでした（青く点滅しているか確認）"
@@ -260,9 +292,19 @@ object Provisioning {
                 ?: return "LeproのBLE書き込み特性が見つかりませんでした"
             val notifyChar = svc.getCharacteristic(NOTIFY_UUID)
                 ?: return "LeproのBLE通知特性が見つかりませんでした"
-            gatt?.setCharacteristicNotification(notifyChar, true)
-            notifyChar.getDescriptor(CCCD)?.let { desc ->
-                if (Build.VERSION.SDK_INT >= 33) {
+            log("特性: A502 properties=0x${writeChar!!.properties.toString(16)} " +
+                "A503 properties=0x${notifyChar.properties.toString(16)}")
+            // Official app writes CCCD, reads it back and verifies 01 00,
+            // retrying the whole enable-notification step on mismatch.
+            // A silently-failed CCCD write = bulb replies never arrive,
+            // which matches the observed 0x1000 timeout.
+            val desc = notifyChar.getDescriptor(CCCD)
+                ?: return "通知用CCCDが見つかりませんでした"
+            var notifyOk = false
+            for (attempt in 1..3) {
+                val local = gatt?.setCharacteristicNotification(notifyChar, true)
+                descLatch = CountDownLatch(1)
+                val writeResult: Any? = if (Build.VERSION.SDK_INT >= 33) {
                     gatt?.writeDescriptor(desc,
                         BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
                 } else {
@@ -270,8 +312,27 @@ object Provisioning {
                     desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     @Suppress("DEPRECATION") gatt?.writeDescriptor(desc)
                 }
-                descLatch.await(5, TimeUnit.SECONDS)
+                log("通知有効化 試行$attempt: local=$local writeDescriptor=$writeResult")
+                if (!descLatch.await(5, TimeUnit.SECONDS)) {
+                    log("CCCD書き込みコールバックなし（5秒）"); continue }
+                if (callback.descStatus != 0) continue
+                descReadLatch = CountDownLatch(1); descReadValue = null
+                val readResult = gatt?.readDescriptor(desc)
+                log("CCCD読み戻し開始: $readResult")
+                if (!descReadLatch.await(5, TimeUnit.SECONDS)) {
+                    log("CCCD読み戻しコールバックなし（5秒）"); continue }
+                val v = descReadValue
+                if (v != null && v.size >= 2 &&
+                    v[0] == 1.toByte() && v[1] == 0.toByte()) {
+                    notifyOk = true; break }
+                log("CCCD値が不正のため再試行します")
+                Thread.sleep(300)
             }
+            if (!notifyOk)
+                return "通知を有効化できませんでした（CCCD確認失敗）。" +
+                    "上のログのstatus値を送ってください"
+            log("通知有効化OK")
+            Thread.sleep(300)
             try {
                 gatt?.requestConnectionPriority(
                     BluetoothGatt.CONNECTION_PRIORITY_HIGH)
@@ -283,20 +344,46 @@ object Provisioning {
         private fun writeRaw(data: ByteArray): Boolean {
             val g = gatt ?: return false
             val c = writeChar ?: return false
-            repeat(3) {
+            log("送信フレーム ${data.size}B: ${hexHead(data, 42)}")
+            // Retry only on immediate rejection, like the official app.
+            // Resending the identical frame (same sn) just because the
+            // write callback is slow can make the bulb drop it as a
+            // duplicate, so an accepted write counts as sent.
+            for (attempt in 1..3) {
                 val latch = CountDownLatch(1); writeLatch.set(latch)
-                val ok = if (Build.VERSION.SDK_INT >= 33) {
+                val result: Any? = if (Build.VERSION.SDK_INT >= 33) {
                     g.writeCharacteristic(c, data,
-                        BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == 0
+                        BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
                 } else {
                     @Suppress("DEPRECATION") c.value = data
                     c.writeType =
                         BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                     @Suppress("DEPRECATION") g.writeCharacteristic(c)
                 }
-                if (ok && latch.await(3, TimeUnit.SECONDS)) return true
+                val accepted = result == 0 || result == true
+                log("writeCharacteristic 試行$attempt: result=$result")
+                if (accepted) {
+                    if (!latch.await(1, TimeUnit.SECONDS))
+                        log("書き込みコールバックなし（送信済みとして続行）")
+                    return true
+                }
                 Thread.sleep(200)
             }
+            // Fallback: some stacks reject NO_RESPONSE if the
+            // characteristic only advertises WRITE.
+            log("NO_RESPONSEが拒否されたためWRITE_TYPE_DEFAULTで再送")
+            val latch = CountDownLatch(1); writeLatch.set(latch)
+            val result: Any? = if (Build.VERSION.SDK_INT >= 33) {
+                g.writeCharacteristic(c, data,
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            } else {
+                @Suppress("DEPRECATION") c.value = data
+                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                @Suppress("DEPRECATION") g.writeCharacteristic(c)
+            }
+            log("writeCharacteristic(DEFAULT): result=$result")
+            if (result == 0 || result == true) {
+                latch.await(3, TimeUnit.SECONDS); return true }
             return false
         }
 
@@ -306,7 +393,10 @@ object Provisioning {
             val encrypted = encrypt(key, iv, plain)
             val (frames, lastSn) = fragment(cmd, encrypted, mtu, sn)
             sn = (lastSn + 1) and 0xFFFF
-            for (f in frames) if (!writeRaw(f)) return null
+            for (f in frames) {
+                if (!writeRaw(f))
+                    log("書き込み失敗（cmd=0x${cmd.toString(16)}）。応答待ちは続行します")
+            }
             val deadline = System.currentTimeMillis() + timeoutSec * 1000
             while (System.currentTimeMillis() < deadline) {
                 val wait = deadline - System.currentTimeMillis()
@@ -324,6 +414,7 @@ object Provisioning {
         }
 
         private fun onNotify(data: ByteArray) {
+            log("通知受信 ${data.size}B: ${hexHead(data, 42)}")
             synchronized(rxBuffer) {
                 data.forEach { rxBuffer.add(it) }
                 while (true) {
@@ -348,8 +439,9 @@ object Provisioning {
                     repeat(10 + payloadLen) { rxBuffer.removeAt(0) }
                     val expectedCrc = ((frameBytes[0].toInt() and 0xFF) shl 8) or
                         (frameBytes[1].toInt() and 0xFF)
-                    if (crc16(frameBytes, 2, frameBytes.size - 2) != expectedCrc)
-                        continue
+                    if (crc16(frameBytes, 2, frameBytes.size - 2) != expectedCrc) {
+                        log("CRC不一致フレームを破棄: ${hexHead(frameBytes, 16)}")
+                        continue }
                     handleFrame(frameBytes)
                 }
             }
@@ -375,7 +467,21 @@ object Provisioning {
 
         private fun emit(cmd: Int, ackSn: Int, encrypted: ByteArray) {
             val key = sessionKeyBytes ?: return
-            val plain = decrypt(key, SESSION_IV, encrypted) ?: return
+            var plain = decrypt(key, SESSION_IV, encrypted)
+            if (plain == null) {
+                // Fallback in case the bulb answers 0x1000 with the
+                // initial key / search IV instead of the session key.
+                val ik = initialKeyBytes
+                if (ik != null) plain = decrypt(ik, SEARCH_IV, encrypted)
+                if (plain != null)
+                    log("応答は初期鍵で復号できました (cmd=0x${cmd.toString(16)})")
+            }
+            if (plain == null) {
+                log("応答を復号できませんでした (cmd=0x${cmd.toString(16)} " +
+                    "ackSn=$ackSn ${encrypted.size}B: ${hexHead(encrypted, 32)})")
+                return
+            }
+            log("応答受信 cmd=0x${cmd.toString(16)} ackSn=$ackSn plain=${plain.size}B")
             responses.offer(Response(cmd, ackSn, plain))
         }
 
@@ -413,14 +519,16 @@ object Provisioning {
             return "⚠ この電球は旧方式（versionCode=${found.versionCode}）で、" +
                 "まだ対応できていません。公式アプリで設定してください"
         val mac = macBytes(found.mac)
-        val session = Session(context, found)
+        val session = Session(context, found, onProgress)
         try {
             onProgress("電球にBLE接続中…")
             session.connect()?.let { return "⚠ $it" }
 
             // Handshake: choose session random, send with initial key.
-            val random = SecureRandom().nextInt()
+            // Official app uses libc rand(): non-negative 31-bit.
+            val random = SecureRandom().nextInt() and 0x7FFFFFFF
             session.sessionKeyBytes = sessionKey(mac, random)
+            session.initialKeyBytes = initialKey(mac)
             val plain = be32(0x5a5aa5a5) + be32(session.mtu - 3) +
                 be32(random) + be32((System.currentTimeMillis() / 1000).toInt())
             onProgress("デバイス情報を取得中… (MTU=${session.mtu})")
