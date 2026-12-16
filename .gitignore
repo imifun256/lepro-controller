@@ -1,0 +1,21 @@
+# Signing keys / secrets — NEVER commit
+keystore/
+*.jks
+*.keystore
+keystore.properties
+local.properties
+# Build outputs
+build/
+app/build/
+.gradle/
+*.apk
+*.aab
+*.apks
+*.xapk
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+# Vendor MQTT client key asset (extracted from official app; not committed)
+app/src/main/assets/mqtt_client_key.pem
+*.pem

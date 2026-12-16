@@ -1,0 +1,497 @@
+package dev.imifun.leprocontroller
+
+import android.content.Context
+import android.util.Base64
+import org.eclipse.paho.client.mqttv3.*
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.math.BigInteger
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.security.KeyFactory
+import java.security.KeyStore
+import java.security.PrivateKey
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.RSAPrivateCrtKeySpec
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.*
+
+class LeproException(message: String) : Exception(message)
+
+data class Device(val did: String, val name: String, val series: String)
+
+/** REST + MQTT client, ported from the web client's app.py. */
+object LeproClient {
+    @Volatile var account: String? = null
+    @Volatile var connected = false
+    /** True while a (re)connect attempt is in flight (watchdog target). */
+    @Volatile var connecting = false
+    @Volatile var error: String? = null
+    val devices = CopyOnWriteArrayList<Device>()
+    val state = HashMap<String, JSONObject>()
+    private var host: String? = null
+    private var token: String? = null
+    private var secret: String? = null
+    @Volatile private var mqtt: MqttClient? = null
+    @Volatile private var lastLoginAttempt = 0L
+    @Volatile private var connectingSince = 0L
+    @Volatile private var sessionGen = 0
+    /** Retained so MQTT can be restarted after activity recreation /
+     *  connection loss without a full re-login. */
+    @Volatile private var mqttInfo: JSONObject? = null
+    @Volatile private var appContext: Context? = null
+    var onChange: (() -> Unit)? = null
+
+    /**
+     * All blocking Paho calls (connect/subscribe/publish/disconnect) run on
+     * this single background thread. Never call them from the UI thread
+     * (ANR when the connection stalls) nor from Paho callbacks: the sync
+     * client's subscribe() waits for SUBACK, which is processed by the
+     * same callback thread that delivers connectComplete, so subscribing
+     * inside connectComplete deadlocks and state never arrives.
+     * Queue is bounded; stale animation frames are dropped, not piled up.
+     */
+    private val mqttExecutor = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(32),
+        { r -> Thread(r, "lepro-mqtt").apply { isDaemon = true } },
+        { _, exec -> exec.queue.poll() /* drop oldest */ })
+
+    private fun notifyChange() { onChange?.invoke() }
+
+    // ------------------------------------------------------------ REST
+    private fun headers(): Map<String, String> {
+        val h = mutableMapOf(
+            "App-Name" to Protocol.APP_NAME, "App-Version" to Protocol.APP_VERSION,
+            "Platform" to "2", "Language" to "en", "Slanguage" to "en",
+            "Timestamp" to (System.currentTimeMillis() / 1000).toString(),
+            "User-Agent" to "LE/${Protocol.APP_VERSION} (lepro-client)")
+        token?.let { h["Authorization"] = "Bearer $it"; h["token"] = it }
+        return h
+    }
+
+    private fun request(method: String, path: String, data: Map<String, String>? = null,
+                        redirected: Boolean = false, allowEmpty: Boolean = false): JSONObject {
+        val conn = URL("https://$host$path").openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = false
+        conn.requestMethod = method
+        conn.connectTimeout = 20000; conn.readTimeout = 20000
+        headers().forEach { (k, v) -> conn.setRequestProperty(k, v) }
+        if (data != null) {
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            val body = data.entries.joinToString("&") {
+                "${URLEncoder.encode(it.key, "UTF-8")}=${URLEncoder.encode(it.value, "UTF-8")}" }
+            conn.outputStream.use { it.write(body.toByteArray()) }
+        }
+        val status = conn.responseCode
+        val stream = if (status >= 400) conn.errorStream else conn.inputStream
+        val text = stream?.let { BufferedReader(InputStreamReader(it)).readText() } ?: ""
+        val payload = try { JSONObject(text) } catch (e: Exception) {
+            throw LeproException("Lepro API HTTP $status") }
+        val code = payload.optInt("code", -9999)
+        if (code == -100 && !redirected) { // vendor region migration
+            val newHost = payload.optJSONObject("data")?.optString("apiHost")
+            if (newHost in Protocol.REGIONS.values) {
+                host = newHost; return request(method, path, data, true)
+            }
+            throw LeproException("Leproが未知のリージョンを返しました")
+        }
+        if (code != 0 || status >= 400) {
+            val msg = payload.optString("msg", payload.optString("message", "")).take(120)
+            if (code == -905) throw LeproException(
+                "Lepro側の頻度制限（code=-905）にかかりました。数分待ってから、1回だけ再試行してください" +
+                    if (msg.isNotEmpty()) "（API: $msg）" else "")
+            if (status == 401 || code in listOf(-202, -203, -204, -205, -900, 401, 1001, 1002))
+                throw LeproException(
+                    "認証に失敗しました（メールアドレス／パスワード、または別端末でのログインを確認してください）" +
+                        if (msg.isNotEmpty()) "（API: $msg）" else "")
+            throw LeproException("Lepro APIエラー (code=$code, http=$status)" +
+                if (msg.isNotEmpty()) ": $msg" else "")
+        }
+        val d = payload.opt("data")
+        return when (d) {
+            is JSONObject -> d
+            is org.json.JSONArray -> JSONObject().put("list", d)
+            else -> if (allowEmpty) JSONObject() else
+                throw LeproException("Lepro APIの応答にデータがありません")
+        }
+    }
+
+    private fun resolveRegion(account: String): String {
+        host = Protocol.REGION_DISCOVERY_HOST
+        val info = request("POST", "/user/region", mapOf(
+            "account" to account,
+            "timestamp" to (System.currentTimeMillis() / 1000).toString()))
+        val apiHost = info.optString("apiHost")
+        return Protocol.REGIONS.entries.firstOrNull { it.value == apiHost }?.key
+            ?: throw LeproException("アカウントのリージョンを特定できませんでした")
+    }
+
+    fun login(context: Context, account: String, password: String, region: String?) {
+        val wait = 20 - (System.currentTimeMillis() - lastLoginAttempt) / 1000
+        if (lastLoginAttempt != 0L && wait > 0)
+            throw LeproException("ログイン試行の間隔が短すぎます。あと${wait + 1}秒待ってください")
+        lastLoginAttempt = System.currentTimeMillis()
+        logout()
+        val r = if (region in Protocol.REGIONS) region!! else resolveRegion(account)
+        host = Protocol.REGIONS[r]
+        val login = request("POST", "/user/login", mapOf(
+            "platform" to "2", "account" to account, "password" to password,
+            "mac" to Protocol.persistentMac(account),
+            "timestamp" to (System.currentTimeMillis() / 1000).toString(),
+            "language" to "en", "fcmToken" to ""))
+        token = login.optString("token").ifEmpty { null }
+        secret = login.optString("secret").ifEmpty { null }
+        if (token == null || secret == null) throw LeproException("ログイン応答が不完全でした")
+        val profile = request("GET", "/user/profile")
+        val devs = fetchDevices()
+        val mqttInfo = profile.optJSONObject("mqtt")
+            ?: throw LeproException("プロフィールにMQTT情報がありませんでした")
+        this.account = account
+        devices.clear(); devices.addAll(devs)
+        synchronized(state) { state.clear(); devs.forEach { state[it.did] = JSONObject() } }
+        error = null
+        try { startMqtt(context, mqttInfo) } catch (e: Exception) {
+            error = "MQTTセットアップに失敗しました: ${e.message}"
+        }
+        notifyChange()
+    }
+
+    /** Authenticated cloud API call (provisioning bind etc.). */
+    fun apiRequest(method: String, path: String,
+                   data: Map<String, String>? = null,
+                   allowEmpty: Boolean = false): JSONObject =
+        request(method, path, data, allowEmpty = allowEmpty)
+
+    val apiHost: String? get() = host
+
+    fun primaryFid(): String {
+        val families = request("GET",
+            "/family/list/timestamp/${System.currentTimeMillis() / 1000}")
+        val list = families.optJSONArray("list")
+            ?: throw LeproException("ファミリー情報が取得できませんでした")
+        for (i in 0 until list.length()) {
+            val fid = list.getJSONObject(i).optString("fid")
+            if (fid.isNotEmpty()) return fid
+        }
+        throw LeproException("fidが取得できませんでした")
+    }
+
+    /** Re-fetch device list; returns dids. Used after provisioning. */
+    fun refreshDevices(): List<String> {
+        val devs = fetchDevices()
+        devices.clear(); devices.addAll(devs)
+        synchronized(state) {
+            devs.forEach { if (!state.containsKey(it.did)) state[it.did] = JSONObject() }
+        }
+        notifyChange()
+        return devs.map { it.did }
+    }
+
+    private fun fetchDevices(): List<Device> {
+        val families = request("GET", "/family/list/timestamp/${System.currentTimeMillis() / 1000}")
+        val out = LinkedHashMap<String, Device>()
+        val list = families.optJSONArray("list") ?: return emptyList()
+        for (i in 0 until list.length()) {
+            val fid = list.getJSONObject(i).optString("fid"); if (fid.isEmpty()) continue
+            val result = request("GET",
+                "/v3/device/list/fid/$fid/timestamp/${System.currentTimeMillis() / 1000}")
+            val devs = result.optJSONArray("list") ?: continue
+            for (j in 0 until devs.length()) {
+                val d = devs.getJSONObject(j)
+                val did = d.optString("did"); if (did.isEmpty()) continue
+                val name = listOf("friendlyName", "nickname", "deviceName", "devName", "name")
+                    .firstNotNullOfOrNull { d.optString(it).trim().ifEmpty { null } }
+                    ?: "Lepro Device"
+                out[did] = Device(did, name,
+                    d.optString("series", d.optString("pid", "")).trim().uppercase())
+            }
+        }
+        return out.values.toList()
+    }
+
+    fun logout() {
+        // Disconnect can block for seconds on a stalled connection, so it
+        // must not run on the caller's thread (logout button = UI thread).
+        sessionGen++
+        val client = mqtt
+        mqtt = null; connected = false; connecting = false; mqttInfo = null
+        token = null; secret = null
+        account = null; devices.clear()
+        synchronized(state) { state.clear() }
+        if (client != null) mqttExecutor.execute {
+            try { client.disconnect(2000) } catch (e: Exception) { }
+            try { client.close() } catch (e: Exception) { }
+        }
+    }
+
+    // ------------------------------------------------------------ MQTT
+    private fun fetchPem(value: String): String {
+        if (!value.startsWith("http://") && !value.startsWith("https://")) return value
+        val url = URL(value)
+        val conn = url.openConnection() as HttpURLConnection
+        // Authenticate only on the active API origin (same policy as web client).
+        if (url.protocol == "https" && url.host == host)
+            headers().forEach { (k, v) -> conn.setRequestProperty(k, v) }
+        conn.connectTimeout = 20000; conn.readTimeout = 20000
+        val text = BufferedReader(InputStreamReader(conn.inputStream)).readText()
+        if (!text.contains("-----BEGIN")) throw LeproException("MQTT証明書データが不正です")
+        return text
+    }
+
+    private fun parseCert(pem: String): X509Certificate =
+        CertificateFactory.getInstance("X.509")
+            .generateCertificate(pem.byteInputStream()) as X509Certificate
+
+    /**
+     * Parse unencrypted RSA private key PEM (bundled app key).
+     * The bundled key is PKCS#1 ("BEGIN RSA PRIVATE KEY"); Android's
+     * Conscrypt/OpenSSL cannot sign with a bare (modulus, exponent) key
+     * (error:04000090:RSA routines:OPENSSL_internal:VALUE_MISSING), so all
+     * CRT parameters must be passed via RSAPrivateCrtKeySpec.
+     * PKCS#8 ("BEGIN PRIVATE KEY") is handled as a fallback.
+     */
+    private fun parseRsaKey(pem: String): PrivateKey {
+        val b64 = pem.lines().map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("-----") && !it.contains(":") }
+            .joinToString("")
+        val der = Base64.decode(b64, Base64.DEFAULT)
+        if (pem.contains("BEGIN PRIVATE KEY")) {
+            return KeyFactory.getInstance("RSA")
+                .generatePrivate(PKCS8EncodedKeySpec(der))
+        }
+        var pos = 0
+        fun readLen(): Int {
+            var len = der[pos++].toInt() and 0xFF
+            if (len and 0x80 != 0) {
+                val n = len and 0x7F; len = 0
+                repeat(n) { len = (len shl 8) or (der[pos++].toInt() and 0xFF) }
+            }
+            return len
+        }
+        fun readInt(): BigInteger {
+            check(der[pos++].toInt() == 0x02) { "invalid key" }
+            val len = readLen()
+            val bytes = der.copyOfRange(pos, pos + len); pos += len
+            return BigInteger(bytes)
+        }
+        check(der[pos++].toInt() == 0x30) { "invalid key" }
+        readLen()
+        val version = readInt()
+        check(version == BigInteger.ZERO) { "unsupported multi-prime RSA key" }
+        val modulus = readInt()
+        val publicExponent = readInt()
+        val privateExponent = readInt()
+        val primeP = readInt()
+        val primeQ = readInt()
+        val primeExponentP = readInt()
+        val primeExponentQ = readInt()
+        val crtCoefficient = readInt()
+        return KeyFactory.getInstance("RSA").generatePrivate(
+            RSAPrivateCrtKeySpec(
+                modulus, publicExponent, privateExponent,
+                primeP, primeQ, primeExponentP, primeExponentQ, crtCoefficient))
+    }
+
+    /**
+     * (Re)start MQTT if not connected/connecting. Called on activity
+     * start (process may have survived with account set but MQTT dead)
+     * and from the 状態更新 button. Failures are surfaced via [error],
+     * never swallowed.
+     */
+    fun ensureConnected(context: Context) {
+        appContext = context.applicationContext
+        if (connected || connecting) return
+        val info = mqttInfo
+        if (account == null || info == null) {
+            error = "セッションが切れています。ログアウトして再ログインしてください" +
+                "（Web版や公式アプリでログインすると、こちらが切れる場合があります）"
+            notifyChange(); return
+        }
+        connecting = true; connectingSince = System.currentTimeMillis()
+        error = null; notifyChange()
+        Thread {
+            try { startMqtt(context.applicationContext, info) }
+            catch (e: Exception) {
+                connecting = false
+                error = "MQTTセットアップに失敗しました: ${e.message}"
+                notifyChange()
+            }
+        }.apply { isDaemon = true; name = "lepro-mqtt-setup" }.start()
+    }
+
+    private fun startMqtt(context: Context, info: JSONObject) {
+        mqttInfo = info; appContext = context.applicationContext
+        val rootPem = fetchPem(info.getString("root"))
+        val certPem = fetchPem(info.getString("cert"))
+        val keyPem = context.assets.open("mqtt_client_key.pem")
+            .bufferedReader().readText()
+        val trustStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null); setCertificateEntry("root", parseCert(rootPem)) }
+        val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setKeyEntry("client", parseRsaKey(keyPem), CharArray(0),
+                arrayOf(parseCert(certPem))) }
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            .apply { init(trustStore) }
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+            .apply { init(keyStore, CharArray(0)) }
+        val ssl = SSLContext.getInstance("TLS").apply {
+            init(kmf.keyManagers, tmf.trustManagers, null) }
+        val client = MqttClient(
+            "ssl://${info.getString("host")}:${info.getInt("port")}",
+            "lepro-app-$secret", org.eclipse.paho.client.mqttv3.persist.MemoryPersistence())
+        val gen = ++sessionGen
+        val old = mqtt
+        if (old != null && old !== client) mqttExecutor.execute {
+            try { old.disconnect(2000) } catch (e: Exception) { }
+            try { old.close() } catch (e: Exception) { }
+        }
+        client.setCallback(object : MqttCallbackExtended {
+            override fun connectComplete(reconnect: Boolean, serverURI: String?) {
+                // Runs on Paho's callback thread: only flip flags and hand
+                // the blocking subscribe/query work to mqttExecutor.
+                // Subscribing here directly deadlocks (SUBACK is processed
+                // by this same thread).
+                connected = true; connecting = false; error = null
+                mqttExecutor.execute {
+                    if (gen != sessionGen) return@execute
+                    var subError: String? = null
+                    devices.forEach { d ->
+                        Protocol.subscriptionTopics(d.did).forEach {
+                            try { client.subscribe(it, 0) }
+                            catch (e: Exception) { subError = e.message } }
+                        publishNow(client, Protocol.topicGet(d.did), Protocol.getPayload())
+                    }
+                    secret?.let {
+                        try { client.subscribe("le/$it/act/app/exe", 0) }
+                        catch (e: Exception) { subError = e.message } }
+                    if (subError != null && gen == sessionGen) {
+                        error = "状態の購読に失敗しました: $subError"
+                        notifyChange()
+                    }
+                }
+                notifyChange()
+            }
+            override fun connectionLost(cause: Throwable?) {
+                connected = false
+                if (gen == sessionGen) {
+                    // automaticReconnect retries with backoff in Paho.
+                    connecting = true; connectingSince = System.currentTimeMillis()
+                    val reason = cause?.message ?: cause?.javaClass?.simpleName ?: "不明"
+                    error = if (reason.contains("auth", true) ||
+                        reason.contains("not authorized", true))
+                        "MQTT認証が切れました（別端末でのログインの可能性）。" +
+                            "ログアウトして再ログインしてください: $reason"
+                    else "MQTTが切断されました。再接続を試みています: $reason"
+                    startWatchdog(gen)
+                }
+                notifyChange()
+            }
+            override fun messageArrived(topic: String, message: MqttMessage) {
+                onMessage(topic, String(message.payload))
+            }
+            override fun deliveryComplete(token: IMqttDeliveryToken?) { }
+        })
+        val opts = MqttConnectOptions().apply {
+            isCleanSession = true
+            keepAliveInterval = 20
+            connectionTimeout = 10
+            isAutomaticReconnect = true
+            socketFactory = ssl.socketFactory
+        }
+        mqtt = client
+        connecting = true; connectingSince = System.currentTimeMillis()
+        startWatchdog(gen)
+        mqttExecutor.execute {
+            try { client.connect(opts) } catch (e: Exception) {
+                if (gen == sessionGen) {
+                    connecting = false
+                    error = "MQTT接続に失敗しました: ${e.message}"
+                    notifyChange()
+                }
+            }
+        }
+    }
+
+    /** If still connecting after 15s, surface an error instead of hanging. */
+    private fun startWatchdog(gen: Int) {
+        val since = connectingSince
+        Thread {
+            try { Thread.sleep(15000) } catch (e: InterruptedException) { return@Thread }
+            if (gen == sessionGen && connecting && !connected &&
+                connectingSince == since) {
+                connecting = false // allow 状態更新 to retry via ensureConnected
+                error = "MQTT接続がタイムアウトしました（15秒）。" +
+                    "ネットワークを確認して、状態更新を押すか再ログインしてください"
+                notifyChange()
+            }
+        }.apply { isDaemon = true; name = "lepro-mqtt-watchdog" }.start()
+    }
+
+    private fun publishNow(client: MqttClient, topic: String, payload: String) {
+        try {
+            client.publish(topic, MqttMessage(payload.toByteArray()).apply { qos = 0 })
+        } catch (e: Exception) { }
+    }
+
+    private fun onMessage(topic: String, payloadText: String) {
+        val payload = try { JSONObject(payloadText) } catch (e: Exception) { return }
+        if (topic == "le/$secret/act/app/exe") {
+            val action = payload.optJSONObject("d")?.optString("action")
+            if (!action.isNullOrEmpty()) {
+                error = "別端末でログインされたためセッションが切れた可能性があります。再ログインしてください"
+                notifyChange()
+            }
+            return
+        }
+        val parts = topic.split("/")
+        if (parts.size < 4 || parts[0] != "le" || parts[2] != "prp") return
+        val d = payload.optJSONObject("d") ?: return
+        synchronized(state) {
+            val cur = state[parts[1]] ?: return
+            d.keys().forEach { cur.put(it, d.get(it)) }
+        }
+        notifyChange()
+    }
+
+    fun queryState(did: String) {
+        val client = mqtt ?: return
+        // Async: publish can block on a stalled socket (ANR from UI thread).
+        mqttExecutor.execute {
+            publishNow(client, Protocol.topicGet(did), Protocol.getPayload()) }
+    }
+
+    fun command(did: String, values: Map<String, Any>, quiet: Boolean = false) {
+        val client = mqtt
+        if (client == null || !connected)
+            throw LeproException("MQTT未接続です。少し待ってから再試行してください")
+        val payload = Protocol.setPayload(values)
+        val queuedAt = System.currentTimeMillis()
+        mqttExecutor.execute {
+            // Drop stale animation frames instead of replaying them late.
+            if (System.currentTimeMillis() - queuedAt > 500) return@execute
+            try {
+                client.publish(Protocol.topicSet(did),
+                    MqttMessage(payload.toByteArray()).apply { qos = 0 })
+            } catch (e: Exception) {
+                error = "送信に失敗しました: ${e.message}"; notifyChange()
+            }
+        }
+        if (!quiet) {
+            synchronized(state) {
+                val cur = state.getOrPut(did) { JSONObject() }
+                values.forEach { (k, v) -> cur.put(k, v) }
+            }
+            notifyChange()
+        }
+    }
+}
