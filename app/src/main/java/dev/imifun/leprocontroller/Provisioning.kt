@@ -51,8 +51,8 @@ object Provisioning {
     // that captured ACK decrypts to 00000003 with these constants
     // (initial key + session IV), which is how the error was found.
     private val KEY_TEMPLATE = hex("34aeb43522130ecff4d2525e6c290bf9")
-    private val SEARCH_IV = hex("2c7eefe2947e635de09c73bd32edf3e3")
-    private val SESSION_IV = hex("50e23b111cc0ae8731f5f3e773abc476")
+    internal val SEARCH_IV = hex("2c7eefe2947e635de09c73bd32edf3e3")
+    internal val SESSION_IV = hex("50e23b111cc0ae8731f5f3e773abc476")
 
     private fun hex(s: String) = ByteArray(s.length / 2) {
         s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
@@ -114,18 +114,27 @@ object Provisioning {
     }
 
     // ------------------------------------------------------------ crypto
-    private fun initialKey(mac: ByteArray): ByteArray =
+    internal fun initialKey(mac: ByteArray): ByteArray =
         mac.copyOfRange(3, 6) + KEY_TEMPLATE.copyOfRange(3, 16)
 
-    private fun sessionKey(mac: ByteArray, random: Int): ByteArray {
+    internal fun sessionKey(mac: ByteArray, random: Int): ByteArray {
         val randBE = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN)
             .putInt(random).array()
         return mac.copyOfRange(3, 6) + randBE + KEY_TEMPLATE.copyOfRange(7, 16)
     }
 
-    /** AES-128-CBC, pad length = PKCS#7 pad + 16 (vendor quirk). */
-    private fun encrypt(key: ByteArray, iv: ByteArray, plain: ByteArray): ByteArray {
-        val padLen = ((plain.size + 15) / 16) * 16 - plain.size + 16
+    /**
+     * AES-128-CBC with standard PKCS#7 padding.
+     * v1.5-v1.9 added 16 to the pad length; that only coincides with
+     * PKCS#7 when the plaintext is a multiple of 16 (cmd 0x1000, 16B),
+     * so the handshake worked but bond (8B) and Wi-Fi JSON were
+     * rejected with ACK result=3. Executing libiot-core.so under
+     * Unicorn (init_msg/searchDeviceInfo/requestBond) produces a
+     * 26B bond frame (16B payload = 8B plain + 8B pad), proving
+     * standard PKCS#7. See ProvisioningTest vectors.
+     */
+    internal fun encrypt(key: ByteArray, iv: ByteArray, plain: ByteArray): ByteArray {
+        val padLen = 16 - plain.size % 16
         val padded = plain + ByteArray(padLen) { padLen.toByte() }
         val cipher = Cipher.getInstance("AES/CBC/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"),
@@ -141,9 +150,8 @@ object Provisioning {
                 IvParameterSpec(iv))
             val plain = cipher.doFinal(data)
             val padLen = plain.last().toInt() and 0xFF
-            // App->bulb uses PKCS#7 pad + 16, but bulb ACKs use plain
-            // PKCS#7 (captured 0xaaaa: 4B result + 12B pad), so accept
-            // any consistent padding length.
+            // Standard PKCS#7 both ways (captured 0xaaaa ACK:
+            // 4B result + 12B pad); accept any consistent pad length.
             if (padLen < 1 || padLen > plain.size) return null
             for (i in plain.size - padLen until plain.size)
                 if ((plain[i].toInt() and 0xFF) != padLen) return null
@@ -165,7 +173,7 @@ object Provisioning {
         return crc and 0xFFFF
     }
 
-    private fun frame(type: Int, sn: Int, cmdOrTotal: Int,
+    internal fun frame(type: Int, sn: Int, cmdOrTotal: Int,
                       payload: ByteArray): ByteArray {
         val out = ByteArray(10 + payload.size)
         out[2] = 0x5A; out[3] = type.toByte()
@@ -592,52 +600,23 @@ object Provisioning {
                 "%02d_%s".format(i, ver(66 + 6 * i)) }
 
             onProgress("電球をbond中… (did=$did pid=$pid)")
-            // v1.8: 0x1001 decrypted with the session key, yet bond
-            // (session key + session IV, official layout) got ACK
-            // result=3. Key/IV/plain all match libiot-core.so, so retry
-            // after a fresh handshake and probe the other key/IV combos;
-            // if every variant is refused the bulb is likely already
-            // bonded to this account, so continue to the cloud bind
-            // instead of giving up (cloud bind is idempotent for the
-            // same did/mac, and Wi-Fi send will prove it either way).
+            // Bond: session key + session IV, plain magic+0 (8B).
+            // With standard PKCS#7 this is a 16B payload / 26B frame,
+            // byte-identical to libiot-core.so requestBond output.
             val bondPlain = be32(0x5a5aa5a5) + be32(0)
-            onProgress("bond平文: ${bondPlain.size}B (magic+0)")
-            var bondResult = -1
             var bondOk = false
-            val bondAttempts: List<Triple<String, ByteArray, ByteArray>> = listOf(
-                Triple("セッション鍵+セッションIV", session.sessionKeyBytes!!, SESSION_IV),
-                Triple("初期鍵+探索IV", initialKey(mac), SEARCH_IV),
-                Triple("セッション鍵+探索IV", session.sessionKeyBytes!!, SEARCH_IV),
-                Triple("初期鍵+セッションIV", initialKey(mac), SESSION_IV))
-            for ((i, attempt) in bondAttempts.withIndex()) {
-                if (i == 1) {
-                    // Re-run the handshake (same random) in case the
-                    // bulb dropped the session after the log report.
-                    onProgress("再ハンドシェイク中…")
-                    session.command(0x1000, plain, initialKey(mac), SEARCH_IV)
-                    Thread.sleep(500)
-                }
-                onProgress("bond試行${i + 1}: ${attempt.first}")
-                val resp = session.command(0x1002, bondPlain,
-                    attempt.second, attempt.third)
-                if (resp != null) {
-                    bondResult = if (resp.plain.size >= 4)
-                        readBe32(resp.plain, 0) else -1
-                    onProgress("bond結果: result=$bondResult")
-                    if (bondResult == 0 || bondResult == 10) {
-                        bondOk = true; break }
-                } else {
-                    onProgress("bond試行${i + 1}: ACK result=" +
-                        "${session.lastAckResult}（応答なし/拒否）")
-                    if (session.lastAckResult == null) break
-                }
-                Thread.sleep(500)
-            }
-            if (!bondOk) {
-                if (session.lastAckResult == null && bondResult == -1)
-                    return "⚠ [手順: bond cmd=0x1002] 応答がありませんでした (did=$did pid=$pid)"
-                onProgress("⚠ bondは拒否されましたが、既にこのアカウントに" +
-                    "bond済みの可能性があるためクラウド登録へ進みます")
+            val bondResp = session.sessionCommand(0x1002, bondPlain)
+            if (bondResp != null) {
+                val bondResult = if (bondResp.plain.size >= 4)
+                    readBe32(bondResp.plain, 0) else -1
+                onProgress("bond結果: result=$bondResult")
+                bondOk = bondResult == 0 || bondResult == 10
+                if (!bondOk)
+                    return "⚠ [手順: bond cmd=0x1002] 電球が拒否しました" +
+                        "（result=$bondResult, did=$did pid=$pid）"
+            } else {
+                return "⚠ [手順: bond cmd=0x1002] 応答がありませんでした" +
+                    "（ACK result=${session.lastAckResult}, did=$did pid=$pid）"
             }
 
             onProgress("クラウドに登録中…")
