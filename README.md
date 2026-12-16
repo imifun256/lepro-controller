@@ -1,5 +1,7 @@
 # Lepro Controller
 
+**日本語** | [English](README.en.md)
+
 [![CI](https://github.com/imifun256/lepro-controller/actions/workflows/ci.yml/badge.svg)](https://github.com/imifun256/lepro-controller/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/imifun256/lepro-controller)](https://github.com/imifun256/lepro-controller/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)

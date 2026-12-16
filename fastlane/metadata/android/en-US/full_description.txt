@@ -1,0 +1,5 @@
+Unofficial Android client for Lepro smart bulbs. Log in, control on/off, brightness, color and white temperature, run smooth color animations from a built-in editor with presets, and pair bulbs to Wi-Fi over Bluetooth — without the official app. Control works from anywhere via the Lepro cloud (internet required); phone and bulb need not share a Wi-Fi network except during pairing.
+
+Verified on the B1 bulb (pid=49, advertisement v2) including BLE pairing. Older bulbs (v1) and the LampUX line are not supported for pairing. The UI is currently in Japanese.
+
+Note: Lepro allows one session per account, so this app and the official app log each other out. Credentials stay on-device (AndroidKeyStore-encrypted); no analytics or tracking. Not affiliated with Lepro.

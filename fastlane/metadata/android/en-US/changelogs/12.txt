@@ -1,0 +1,1 @@
+v2.1: Pairing now proceeds even when the bulb reports already-bonded (result=7); reset guidance on failure; already-bonded bulbs marked in scan list. BLE Wi-Fi pairing verified on a real B1 bulb.
