@@ -219,6 +219,7 @@ object Provisioning {
         @Volatile private var descReadValue: ByteArray? = null
         private val writeLatch = AtomicReference<CountDownLatch?>()
         val responses = LinkedBlockingQueue<Response>()
+        @Volatile var lastAckResult: Int? = null
         @Volatile var sessionKeyBytes: ByteArray? = null
         private val rxBuffer = mutableListOf<Byte>()
         private var fragTotal = -1
@@ -399,6 +400,7 @@ object Provisioning {
         /** Send command, wait for cmd+1 response. Null on timeout. */
         fun command(cmd: Int, plain: ByteArray, key: ByteArray,
                     iv: ByteArray, timeoutSec: Long = 10): Response? {
+            lastAckResult = null
             val encrypted = encrypt(key, iv, plain)
             val (frames, lastSn) = fragment(cmd, encrypted, mtu, sn)
             sn = (lastSn + 1) and 0xFFFF
@@ -413,6 +415,7 @@ object Provisioning {
                 if (r.cmd == cmd + 1) return r
                 if (r.cmd == 0xaaaa && r.plain.size >= 4 &&
                     readBe32(r.plain, 0) != 0) {
+                    lastAckResult = readBe32(r.plain, 0)
                     log("電球がACKエラーで拒否しました (cmd=0x${cmd.toString(16)} " +
                         "result=${readBe32(r.plain, 0)})")
                     return null
@@ -568,8 +571,18 @@ object Provisioning {
                 "ペアリングモードで青く点滅しているか、スマホを電球に近づけて確認してください"
             val info = infoResp.plain
             if (info.size < 66) return "⚠ デバイス情報が短すぎます（${info.size}B）"
-            val pid = readBe32(info, 4)
-            val did = readBe32(info, 8)
+            // did/pid are unsigned 32-bit (v1.8 showed did negative).
+            val pid = readBe32(info, 4).toLong() and 0xFFFFFFFFL
+            val did = readBe32(info, 8).toLong() and 0xFFFFFFFFL
+            onProgress("デバイス情報: verCode=${info[0].toInt() and 0xFF} " +
+                "state=${info[1].toInt() and 0xFF} " +
+                "flag=${info[2].toInt() and 1} cap=${(info[2].toInt() and 0xFF) ushr 1} " +
+                "wifiChan=${info[3].toInt() and 0xFF} pid=$pid did=$did " +
+                "runtime=${readBe32(info, 12)} mtu=${readBe32(info, 16)} " +
+                "bleRssi=${info[20].toInt()} wifiRssi=${info[21].toInt()} " +
+                "scanIsBond=${found.isBond} cipher=${found.cipher}")
+            onProgress("セッション鍵: MAC末尾3B+乱数(BE)+テンプレート[7..] " +
+                "(乱数下位16bit=0x${(random and 0xFFFF).toString(16)})")
             val count = info[65].toInt() and 0xFF
             fun ver(off: Int) = if (info.size >= off + 3)
                 "${info[off].toInt() and 0xFF}.${info[off + 1].toInt() and 0xFF}." +
@@ -579,13 +592,53 @@ object Provisioning {
                 "%02d_%s".format(i, ver(66 + 6 * i)) }
 
             onProgress("電球をbond中… (did=$did pid=$pid)")
-            val bondResp = session.sessionCommand(0x1002, be32(0x5a5aa5a5) + be32(0))
-                ?: return "⚠ [手順: bond cmd=0x1002] 応答がありませんでした (did=$did pid=$pid)"
-            val bondResult = if (bondResp.plain.size >= 4)
-                readBe32(bondResp.plain, 0) else -1
-            onProgress("bond結果: result=$bondResult")
-            if (bondResult != 0 && bondResult != 10)
-                return "⚠ [手順: bond] 電球に拒否されました（result=$bondResult, did=$did pid=$pid）"
+            // v1.8: 0x1001 decrypted with the session key, yet bond
+            // (session key + session IV, official layout) got ACK
+            // result=3. Key/IV/plain all match libiot-core.so, so retry
+            // after a fresh handshake and probe the other key/IV combos;
+            // if every variant is refused the bulb is likely already
+            // bonded to this account, so continue to the cloud bind
+            // instead of giving up (cloud bind is idempotent for the
+            // same did/mac, and Wi-Fi send will prove it either way).
+            val bondPlain = be32(0x5a5aa5a5) + be32(0)
+            onProgress("bond平文: ${bondPlain.size}B (magic+0)")
+            var bondResult = -1
+            var bondOk = false
+            val bondAttempts: List<Triple<String, ByteArray, ByteArray>> = listOf(
+                Triple("セッション鍵+セッションIV", session.sessionKeyBytes!!, SESSION_IV),
+                Triple("初期鍵+探索IV", initialKey(mac), SEARCH_IV),
+                Triple("セッション鍵+探索IV", session.sessionKeyBytes!!, SEARCH_IV),
+                Triple("初期鍵+セッションIV", initialKey(mac), SESSION_IV))
+            for ((i, attempt) in bondAttempts.withIndex()) {
+                if (i == 1) {
+                    // Re-run the handshake (same random) in case the
+                    // bulb dropped the session after the log report.
+                    onProgress("再ハンドシェイク中…")
+                    session.command(0x1000, plain, initialKey(mac), SEARCH_IV)
+                    Thread.sleep(500)
+                }
+                onProgress("bond試行${i + 1}: ${attempt.first}")
+                val resp = session.command(0x1002, bondPlain,
+                    attempt.second, attempt.third)
+                if (resp != null) {
+                    bondResult = if (resp.plain.size >= 4)
+                        readBe32(resp.plain, 0) else -1
+                    onProgress("bond結果: result=$bondResult")
+                    if (bondResult == 0 || bondResult == 10) {
+                        bondOk = true; break }
+                } else {
+                    onProgress("bond試行${i + 1}: ACK result=" +
+                        "${session.lastAckResult}（応答なし/拒否）")
+                    if (session.lastAckResult == null) break
+                }
+                Thread.sleep(500)
+            }
+            if (!bondOk) {
+                if (session.lastAckResult == null && bondResult == -1)
+                    return "⚠ [手順: bond cmd=0x1002] 応答がありませんでした (did=$did pid=$pid)"
+                onProgress("⚠ bondは拒否されましたが、既にこのアカウントに" +
+                    "bond済みの可能性があるためクラウド登録へ進みます")
+            }
 
             onProgress("クラウドに登録中…")
             val fid = LeproClient.primaryFid()
@@ -597,9 +650,11 @@ object Provisioning {
                     "timestamp" to (System.currentTimeMillis() / 1000).toString(),
                     "mcuVersions" to mcuVersions))
             } catch (e: Exception) {
-                // Roll back device bond like the official app.
-                try { session.sessionCommand(0x1004, be32(0x5a5aa5a5) + be32(0)) }
-                catch (_: Exception) { }
+                // Roll back device bond like the official app, but
+                // only if our bond actually succeeded.
+                if (bondOk) try {
+                    session.sessionCommand(0x1004, be32(0x5a5aa5a5) + be32(0))
+                } catch (_: Exception) { }
                 return "⚠ [手順: クラウド登録 /device/bind] 失敗しました: ${e.message} (did=$did pid=$pid)"
             }
             val mqtt = bind.optJSONObject("mqtt")
