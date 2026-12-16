@@ -599,19 +599,37 @@ object Provisioning {
             val mcuVersions = (0 until minOf(count, 3)).joinToString(",") { i ->
                 "%02d_%s".format(i, ver(66 + 6 * i)) }
 
+            val devState = info[1].toInt() and 0xFF
             onProgress("電球をbond中… (did=$did pid=$pid)")
             // Bond: session key + session IV, plain magic+0 (8B).
             // With standard PKCS#7 this is a 16B payload / 26B frame,
             // byte-identical to libiot-core.so requestBond output.
             val bondPlain = be32(0x5a5aa5a5) + be32(0)
             var bondOk = false
+            var alreadyBonded = false
             val bondResp = session.sessionCommand(0x1002, bondPlain)
             if (bondResp != null) {
                 val bondResult = if (bondResp.plain.size >= 4)
                     readBe32(bondResp.plain, 0) else -1
                 onProgress("bond結果: result=$bondResult")
                 bondOk = bondResult == 0 || bondResult == 10
-                if (!bondOk)
+                if (bondResult == 7) {
+                    // Observed on a bulb with scanIsBond=true and
+                    // state=49 (MQTT up): the bulb decrypts fine and
+                    // answers 0x1003, but refuses to bond again.
+                    // The official app filters isBond=true devices out
+                    // of the add-device scan entirely, i.e. result=7
+                    // means "already bonded/configured", not a crypto
+                    // failure. If it is bonded to this account, cloud
+                    // bind + Wi-Fi send will succeed, so proceed; if
+                    // it belongs to another account those steps fail
+                    // and we show reset guidance instead.
+                    alreadyBonded = true
+                    onProgress("bond result=7: 既にbond済みの電球です" +
+                        "（scanIsBond=${found.isBond} state=$devState）。" +
+                        "このアカウントの電球ならそのまま設定できるので、" +
+                        "クラウド登録とWi-Fi送信を試します")
+                } else if (!bondOk)
                     return "⚠ [手順: bond cmd=0x1002] 電球が拒否しました" +
                         "（result=$bondResult, did=$did pid=$pid）"
             } else {
@@ -630,10 +648,19 @@ object Provisioning {
                     "mcuVersions" to mcuVersions))
             } catch (e: Exception) {
                 // Roll back device bond like the official app, but
-                // only if our bond actually succeeded.
+                // only if our bond actually succeeded. Never unbind
+                // a pre-existing bond (alreadyBonded) on failure.
                 if (bondOk) try {
                     session.sessionCommand(0x1004, be32(0x5a5aa5a5) + be32(0))
                 } catch (_: Exception) { }
+                if (alreadyBonded)
+                    return "⚠ [手順: クラウド登録 /device/bind] 既にbond済み" +
+                        "（bond result=7）の電球をこのアカウントに登録できませんでした: " +
+                        "${e.message} (did=$did pid=$pid)。" +
+                        "別のアカウントに紐付いている可能性があります。" +
+                        "設定し直す場合は電球をリセットしてください：" +
+                        "壁スイッチを約2秒間隔でOFF→ONを4回、青く点滅したら" +
+                        "もう一度スキャンからやり直してください"
                 return "⚠ [手順: クラウド登録 /device/bind] 失敗しました: ${e.message} (did=$did pid=$pid)"
             }
             val mqtt = bind.optJSONObject("mqtt")
@@ -693,12 +720,20 @@ object Provisioning {
             val wifiResp = session.sessionCommand(0x1008,
                 (json.toString() + "\u0000").toByteArray(Charsets.UTF_8),
                 timeoutSec = 15)
-                ?: return "⚠ [手順: Wi-Fi情報送信 cmd=0x1008] 応答がありませんでした (domain=$domain)"
+                ?: return "⚠ [手順: Wi-Fi情報送信 cmd=0x1008] 応答がありませんでした (domain=$domain)" +
+                    if (alreadyBonded) "。既にbond済み（bond result=7）のため" +
+                        "受け付けられていない可能性があります。電球をリセット" +
+                        "（壁スイッチを約2秒間隔でOFF→ONを4回、青く点滅）してから" +
+                        "やり直してください" else ""
             val wifiResult = if (wifiResp.plain.size >= 4)
                 readBe32(wifiResp.plain, 0) else -1
             onProgress("Wi-Fi情報送信結果: result=$wifiResult")
             if (wifiResult != 0)
-                return "⚠ [手順: Wi-Fi情報送信] 電球が拒否しました（result=$wifiResult, domain=$domain）"
+                return "⚠ [手順: Wi-Fi情報送信] 電球が拒否しました（result=$wifiResult, domain=$domain）" +
+                    if (alreadyBonded) "。既にbond済み（bond result=7）の電球は" +
+                        "Wi-Fi設定を受け付けない場合があります。電球をリセット" +
+                        "（壁スイッチを約2秒間隔でOFF→ONを4回、青く点滅）してから" +
+                        "やり直してください" else ""
 
             onProgress("電球がWi-Fiに接続するのを待っています…")
             val deadline = System.currentTimeMillis() + 90_000

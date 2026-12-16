@@ -623,7 +623,8 @@ class MainActivity : Activity() {
                 val err = Provisioning.scan(this, 10) { found ->
                     runOnUiThread {
                         val label = "${found.name ?: "Leproデバイス"}  ${found.mac}  " +
-                            "pid=${found.pid ?: "?"} v${found.versionCode} (電波 ${found.rssi}dBm)"
+                            "pid=${found.pid ?: "?"} v${found.versionCode} (電波 ${found.rssi}dBm)" +
+                            if (found.isBond) " ⚠既にbond済み" else ""
                         deviceList.addView(button(label) {
                             selected = found
                             status.text = "選択中: $label" })
