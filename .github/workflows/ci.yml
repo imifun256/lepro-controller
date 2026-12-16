@@ -1,0 +1,21 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Unit tests
+        # Full APK builds need the MQTT client key asset and the release
+        # signing key, neither of which is in this repo; unit tests
+        # (protocol / provisioning vectors) need neither.
+        run: ./gradlew testDebugUnitTest --stacktrace

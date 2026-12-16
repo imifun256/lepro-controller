@@ -1,5 +1,12 @@
 # Lepro Controller
 
+[![CI](https://github.com/imifun256/lepro-controller/actions/workflows/ci.yml/badge.svg)](https://github.com/imifun256/lepro-controller/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/imifun256/lepro-controller)](https://github.com/imifun256/lepro-controller/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+Unofficial Android client for Lepro smart bulbs: login, control,
+animations, and BLE Wi-Fi pairing — no official app needed.
+
 Leproスマート電球（B1など）用の**非公式**Androidクライアントです。
 公式「Lepro」アプリの代わりに、ログイン・点灯操作・アニメーション・
 Wi-Fiペアリングをこのアプリだけで行えます。
@@ -47,15 +54,40 @@ Wi-Fiペアリングをこのアプリだけで行えます。
    （電球は2.4GHzのみ対応。SSIDは現在の接続先が自動入力されます）
 4. 「この電球にWi-Fiを設定する」→ 接続完了まで自動で進みます
 
-対応範囲：Wi-Fi+Bluetooth両対応の新方式電球（広告versionCode > 1、例：B1の一部）。
+対応範囲：Wi-Fi+Bluetooth両対応の新方式電球（広告versionCode > 1）。
 旧方式（versionCode = 1）の電球は未対応で、その旨が画面に表示されます。
+
+⚠️ **リセット状態はタイムアウトで元に戻ります。** 青く点滅したら、
+時間を置かずにすぐスキャン→設定してください。
+
+## 対応デバイス
+
+| モデル | 操作 | ペアリング | 備考 |
+|---|---|---|---|
+| B1（pid=49, v2） | ✅ 実機確認 | ✅ 実機確認（2026-12-16） | 開発者の電球 |
+| その他の新方式（v>1） | 未確認 | 未確認 | 動いたら[報告](https://github.com/imifun256/lepro-controller/issues/new?template=device_report.md)歓迎 |
+| 旧方式（v=1） | クラウド操作のみ可の可能性 | ❌ 未対応 | LampUX系は対象外 |
+
+## プライバシー
+
+- 認証情報は端末内のみにAndroidKeyStoreで暗号化保存。開発者サーバーへの送信なし
+- アナリティクス／トラッキングなし。通信先はLeproクラウドのみ
+- スクリーンショットは現在未掲載（メールアドレス等が写るため）。用意できたら追加予定
 
 ## ビルド
 
-- 通常環境：`./gradlew assembleRelease`（要Android SDK、`local.properties` に `sdk.dir`）
-- MQTTクライアント鍵（`app/src/main/assets/mqtt_client_key.pem`）と署名鍵はリポジトリに含まれません。ビルド前に公式アプリ由来の鍵ファイルを配置してください。自分の鍵で署名してください
-  （`keystore/keystore.properties` に `storePassword` / `keyPassword` / `keyAlias`）
-- 開発環境の都合で、公式リリースAPKは `./build-manual.sh`
+正直な前提：**このリポジトリだけでは、実際に電球へ繋がるAPKは作れません。**
+MQTT接続に公式アプリ由来のクライアント鍵
+（`app/src/main/assets/mqtt_client_key.pem`）が必要で、再配布できないため
+リポジトリに含めていないからです。鍵を自分で用意できる場合のみ動作します。
+ユニットテスト（プロトコル／ペアリングのバイト一致ベクタ）は鍵なしで実行でき、
+CIでも回しています。
+
+- ユニットテスト：`./gradlew testDebugUnitTest`（要Android SDK）
+- APK（通常環境）：`./gradlew assembleRelease`
+  （`local.properties` に `sdk.dir`、鍵アセット配置、自分の署名鍵
+  `keystore/keystore.properties` に `storePassword` / `keyPassword` / `keyAlias`）
+- 公式リリースAPKは開発環境の都合で `./build-manual.sh`
   （kotlinc + aapt2 + d8 + apksigner）でビルドしています
 
 ### リリース手順（メンテナ向け）
@@ -72,3 +104,9 @@ Wi-Fiペアリングをこのアプリだけで行えます。
 [Wheemer/lepro-cloud](https://github.com/Wheemer/lepro-cloud) の解析を参考にしています
 （`LICENSE.lepro-cloud` 参照）。BLEプロビジョニングは公式アプリの解析に基づく
 自前実装です。
+
+## ライセンス
+
+MIT License（`LICENSE`）。第三者コンポーネントは `NOTICE.md` 参照。
+
+変更履歴は `CHANGELOG.md`、脆弱性報告は `SECURITY.md` を参照してください。
