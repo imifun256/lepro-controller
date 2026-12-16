@@ -44,9 +44,15 @@ object Provisioning {
     private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private const val COMPANY_ID = 0x504C
 
-    private val KEY_TEMPLATE = hex("fffb0f8538563daed51e362d39270a0f")
-    private val SEARCH_IV = hex("d964685ca6219b5b54d124362e3a0c0a")
-    private val SESSION_IV = hex("67b19357e70fb4ee96d21b9b919e80c0")
+    // Constants from libiot-core.so .rodata (init_msg: template at
+    // 0x4cbba, search IV 0x4cbca, session IV 0x4cbda). v1.5-v1.7 used
+    // bytes 0x1000 earlier in the file by mistake, so the bulb could
+    // not decrypt cmd 0x1000 and replied LE_CMD_ACK (0xaaaa) result=3;
+    // that captured ACK decrypts to 00000003 with these constants
+    // (initial key + session IV), which is how the error was found.
+    private val KEY_TEMPLATE = hex("34aeb43522130ecff4d2525e6c290bf9")
+    private val SEARCH_IV = hex("2c7eefe2947e635de09c73bd32edf3e3")
+    private val SESSION_IV = hex("50e23b111cc0ae8731f5f3e773abc476")
 
     private fun hex(s: String) = ByteArray(s.length / 2) {
         s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
@@ -135,7 +141,10 @@ object Provisioning {
                 IvParameterSpec(iv))
             val plain = cipher.doFinal(data)
             val padLen = plain.last().toInt() and 0xFF
-            if (padLen < 16 || padLen > plain.size) return null
+            // App->bulb uses PKCS#7 pad + 16, but bulb ACKs use plain
+            // PKCS#7 (captured 0xaaaa: 4B result + 12B pad), so accept
+            // any consistent padding length.
+            if (padLen < 1 || padLen > plain.size) return null
             for (i in plain.size - padLen until plain.size)
                 if ((plain[i].toInt() and 0xFF) != padLen) return null
             plain.copyOfRange(0, plain.size - padLen)
@@ -402,6 +411,12 @@ object Provisioning {
                 val wait = deadline - System.currentTimeMillis()
                 val r = responses.poll(wait, TimeUnit.MILLISECONDS) ?: break
                 if (r.cmd == cmd + 1) return r
+                if (r.cmd == 0xaaaa && r.plain.size >= 4 &&
+                    readBe32(r.plain, 0) != 0) {
+                    log("電球がACKエラーで拒否しました (cmd=0x${cmd.toString(16)} " +
+                        "result=${readBe32(r.plain, 0)})")
+                    return null
+                }
                 // async reports (0x2100 etc.) are ignored here
             }
             return null
@@ -469,12 +484,21 @@ object Provisioning {
             val key = sessionKeyBytes ?: return
             var plain = decrypt(key, SESSION_IV, encrypted)
             if (plain == null) {
-                // Fallback in case the bulb answers 0x1000 with the
-                // initial key / search IV instead of the session key.
+                // Before the 0x1000 handshake succeeds the bulb has no
+                // session key yet and encrypts ACKs with the initial
+                // key + session IV (verified on a captured 0xaaaa).
                 val ik = initialKeyBytes
-                if (ik != null) plain = decrypt(ik, SEARCH_IV, encrypted)
+                if (ik != null) {
+                    plain = decrypt(ik, SESSION_IV, encrypted)
+                        ?: decrypt(ik, SEARCH_IV, encrypted)
+                }
                 if (plain != null)
                     log("応答は初期鍵で復号できました (cmd=0x${cmd.toString(16)})")
+            }
+            if (plain != null && cmd == 0xaaaa) {
+                val result = if (plain.size >= 4) readBe32(plain, 0) else -1
+                log("電球ACK (LE_CMD_ACK): ackSn=$ackSn result=$result" +
+                    if (result == 3) "（電球がコマンドを復号/検証できませんでした）" else "")
             }
             if (plain == null) {
                 log("応答を復号できませんでした (cmd=0x${cmd.toString(16)} " +
